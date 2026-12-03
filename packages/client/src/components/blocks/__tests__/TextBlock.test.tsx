@@ -221,6 +221,25 @@ describe("TextBlock", () => {
     expect(line.classList.contains("highlighted-line")).toBe(true);
   });
 
+  it("rewrites server-rendered local file hrefs to the standalone /file viewer URL", () => {
+    const pdfPath = "/Users/yueyuan/outputs/resume.pdf";
+    renderWithSessionMetadata(
+      <TextBlock
+        text=""
+        augmentHtml={`<p><a href="/api/local-file?path=${encodeURIComponent(pdfPath)}" class="local-file-link" data-file-path="${pdfPath}">resume.pdf</a> <a href="/api/local-file?path=docs%2Fguide.md&amp;line=4" class="local-file-link" data-file-path="docs/guide.md" data-line="4" data-line-end="9">guide.md</a></p>`}
+      />,
+    );
+
+    expect(
+      screen.getByRole("link", { name: "resume.pdf" }).getAttribute("href"),
+    ).toBe(`/file?path=${encodeURIComponent(pdfPath)}`);
+    expect(
+      screen.getByRole("link", { name: "guide.md" }).getAttribute("href"),
+    ).toBe(
+      `/file?path=${encodeURIComponent("/Users/yueyuan/project/docs/guide.md")}&line=4&lineEnd=9`,
+    );
+  });
+
   it("linkifies plain local image paths and opens them in the file viewer", async () => {
     vi.mocked(api.getFilePreview).mockResolvedValue({
       kind: "image",
@@ -239,10 +258,9 @@ describe("TextBlock", () => {
     );
 
     const link = screen.getByRole("link", { name: /\/tmp\/kitten\.png/i });
-    expect(link.getAttribute("href")).toBe(
-      "/api/local-image?path=%2Ftmp%2Fkitten.png",
-    );
+    expect(link.getAttribute("href")).toBe("/file?path=%2Ftmp%2Fkitten.png");
     expect(link.getAttribute("data-media-type")).toBe("image");
+    expect(link.getAttribute("data-file-path")).toBe("/tmp/kitten.png");
 
     fireEvent.click(link);
 

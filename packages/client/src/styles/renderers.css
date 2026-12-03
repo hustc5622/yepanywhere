@@ -210,21 +210,40 @@
   text-decoration: underline;
 }
 
-/* Local media links (clickable placeholders for images/videos in markdown) */
+/* Local file & media links in rendered markdown */
+.local-file-link,
 .local-media-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4em;
+  display: inline;
+  padding: 0.05em 0.38em;
+  border: 1px solid color-mix(in srgb, var(--link-color) 24%, transparent);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--link-color) 9%, transparent);
+  color: var(--link-color);
+  text-decoration: none;
   cursor: pointer;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.local-file-link:hover,
+.local-media-link:hover {
+  background: color-mix(in srgb, var(--link-color) 16%, transparent);
+  border-color: color-mix(in srgb, var(--link-color) 42%, transparent);
+  text-decoration: none;
+}
+
+.local-file-link > code,
+.local-media-link > code {
+  padding: 0;
+  background: transparent;
+  color: inherit;
 }
 
 .local-media-type {
+  margin-left: 0.35em;
   font-size: var(--font-size-inline-caption);
-  opacity: 0.6;
-}
-
-.local-file-link {
-  cursor: pointer;
+  opacity: 0.65;
 }
 
 /* Blockquotes in streaming blocks */

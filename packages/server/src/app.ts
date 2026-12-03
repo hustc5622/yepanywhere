@@ -1869,7 +1869,7 @@ export function createApp(options: AppOptions): AppResult {
   // Local media and document previews are available for any path the server
   // can read; access is gated by the normal API authentication only.
   app.route("/api/local-image", createLocalImageRoutes());
-  app.route("/api/local-file", createLocalFileRoutes());
+  app.route("/api/local-file", createLocalFileRoutes({ basePath }));
   // Unified file preview API; the routes above are thin wrappers over the
   // same core (packages/server/src/file-preview).
   app.route("/api/fs", createFsRoutes({ scanner }));

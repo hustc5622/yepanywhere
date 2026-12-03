@@ -2,6 +2,7 @@ import { type GitFileChange, isMarkdownFilePath } from "@yep-anywhere/shared";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api } from "../api/client";
+import { MarkdownHtmlBlock } from "../components/MarkdownHtmlBlock";
 import { PageHeader } from "../components/PageHeader";
 import { ProjectSelector } from "../components/ProjectSelector";
 import { CardListSkeleton } from "../components/Skeleton";
@@ -441,10 +442,9 @@ function GitDiffModalContent({
 
       {showMarkdownPreview && markdownHtml ? (
         <div className="markdown-preview">
-          <div
+          <MarkdownHtmlBlock
             className="markdown-rendered"
-            // biome-ignore lint/security/noDangerouslySetInnerHtml: server-rendered HTML
-            dangerouslySetInnerHTML={{ __html: markdownHtml }}
+            html={markdownHtml}
           />
         </div>
       ) : displayResult.diffHtml ? (

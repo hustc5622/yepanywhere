@@ -1,5 +1,6 @@
 import {
   detectFilePaths,
+  getFileTypeInfo,
   getMediaPreviewKind,
   getPathBasename,
   isLikelyFilePath,
@@ -35,25 +36,77 @@ export interface SafeMarkdownOptions {
   linkStyle?: "message" | "document";
 }
 
+interface ParsedLocalTarget {
+  path: string;
+  line?: number;
+  lineEnd?: number;
+  column?: number;
+  /** Human-readable path (with optional line suffix) for tooltips. */
+  displayPath: string;
+}
+
 /**
  * Check if a string looks like an absolute local file path.
- * Must start with / (but not //) and contain a file extension.
+ * Must start with / (but not //) and name a file (extension or known filename).
  */
 function isLocalFilePath(href: string): boolean {
   const trimmed = href.trim();
   if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return false;
-  // Must have a file extension after the last /
-  const basename = trimmed.split("/").pop() ?? "";
-  return basename.includes(".");
+  const { path } = parseLineColumn(trimmed);
+  if (!path || path.startsWith("//") || /\p{C}/u.test(path)) return false;
+  const basename = path.split("/").pop() ?? "";
+  return basename.includes(".") || getFileTypeInfo(path) !== undefined;
 }
 
 /**
- * Convert a `file://` URL (as emitted by Codex and other agents) into the
- * absolute local path it names, so it renders like a plain absolute path link.
+ * Strip an optional trailing `#L10` or `#L10-L20` line anchor from a file
+ * destination. Other hash fragments (e.g. `#summary`) are left untouched so
+ * callers can reject or keep them inert as before.
+ */
+function extractLineAnchor(href: string): {
+  base: string;
+  line?: number;
+  lineEnd?: number;
+} {
+  const match = /^(.*?)#L(\d+)(?:-L?(\d+))?$/i.exec(href.trim());
+  if (!match?.[1] || !match[2]) return { base: href.trim() };
+  const line = Number.parseInt(match[2], 10);
+  const rawEnd = match[3] ? Number.parseInt(match[3], 10) : undefined;
+  const lineEnd =
+    rawEnd !== undefined && Number.isFinite(rawEnd) && rawEnd >= line
+      ? rawEnd
+      : undefined;
+  return {
+    base: match[1],
+    line: Number.isFinite(line) ? line : undefined,
+    lineEnd,
+  };
+}
+
+function formatTargetDisplayPath(target: {
+  path: string;
+  line?: number;
+  lineEnd?: number;
+  column?: number;
+}): string {
+  if (target.line === undefined) return target.path;
+  if (target.lineEnd !== undefined) {
+    return `${target.path}:${target.line}-${target.lineEnd}`;
+  }
+  if (target.column !== undefined) {
+    return `${target.path}:${target.line}:${target.column}`;
+  }
+  return `${target.path}:${target.line}`;
+}
+
+/**
+ * Convert a `file://` URL (as emitted by Codex, Antigravity, and other agents)
+ * into the absolute local path (plus optional line range) it names.
  * Only local hosts (`file:///...`, `file://localhost/...`) are accepted.
  */
-function fileUrlToLocalPath(href: string): string | null {
-  const match = /^file:\/\/(?:localhost)?(\/[^?#]*)$/i.exec(href.trim());
+function parseFileUrlTarget(href: string): ParsedLocalTarget | null {
+  const { base, line: hashLine, lineEnd } = extractLineAnchor(href);
+  const match = /^file:\/\/(?:localhost)?(\/[^?#]*)$/i.exec(base);
   if (!match?.[1]) return null;
   let decoded: string;
   try {
@@ -62,32 +115,91 @@ function fileUrlToLocalPath(href: string): string | null {
     return null;
   }
   if (decoded.startsWith("//") || /\p{C}/u.test(decoded)) return null;
-  return isLocalFilePath(decoded) ? decoded : null;
+  if (!isLocalFilePath(decoded)) return null;
+  const parsed = parseLineColumn(decoded);
+  const line = hashLine ?? parsed.line;
+  const column = hashLine === undefined ? parsed.column : undefined;
+  return {
+    path: parsed.path,
+    line,
+    lineEnd,
+    column,
+    displayPath: formatTargetDisplayPath({
+      path: parsed.path,
+      line,
+      lineEnd,
+      column,
+    }),
+  };
 }
 
-/** Link destination with `file://` URLs normalized to absolute local paths. */
-function normalizeLocalHref(href: string): string {
-  return fileUrlToLocalPath(href) ?? href;
+/**
+ * Parse an absolute local path or `file://` URL (with optional `:line[:col]`
+ * or `#L<n>[-L<m>]`) into a normalized local target.
+ */
+function parseAbsoluteLocalTarget(href: string): ParsedLocalTarget | null {
+  const fromFileUrl = parseFileUrlTarget(href);
+  if (fromFileUrl) return fromFileUrl;
+
+  const { base, line: hashLine, lineEnd } = extractLineAnchor(href);
+  if (!base.startsWith("/") || base.startsWith("//")) return null;
+  let decoded = base;
+  try {
+    decoded = decodeURIComponent(base);
+  } catch {
+    // Keep raw path when a filename contains a literal `%`.
+  }
+  if (/[?#\p{C}]/u.test(decoded) || !isLocalFilePath(decoded)) return null;
+  const parsed = parseLineColumn(decoded);
+  const line = hashLine ?? parsed.line;
+  const column = hashLine === undefined ? parsed.column : undefined;
+  return {
+    path: parsed.path,
+    line,
+    lineEnd,
+    column,
+    displayPath: formatTargetDisplayPath({
+      path: parsed.path,
+      line,
+      lineEnd,
+      column,
+    }),
+  };
 }
 
 /** Relative file links are resolved against the session project by the client. */
-function getRelativeFilePath(href: string): string | null {
+function parseRelativeFileTarget(href: string): ParsedLocalTarget | null {
+  const { base, line: hashLine, lineEnd } = extractLineAnchor(href);
   let decoded: string;
   try {
-    decoded = decodeURIComponent(href.trim());
+    decoded = decodeURIComponent(base);
   } catch {
     return null;
   }
-  const { path } = parseLineColumn(decoded);
+  const parsed = parseLineColumn(decoded);
   if (
-    !path ||
-    /^[a-z][a-z\d+.-]*:/i.test(path) ||
-    /^[\/~]/.test(path) ||
-    /[?#\\\p{C}]/u.test(path)
+    !parsed.path ||
+    /^[a-z][a-z\d+.-]*:/i.test(parsed.path) ||
+    /^[\/~]/.test(parsed.path) ||
+    /[?#\\\p{C}]/u.test(parsed.path)
   ) {
     return null;
   }
-  return isLikelyFilePath(path) ? decoded : null;
+  if (!isLikelyFilePath(parsed.path)) return null;
+  const line = hashLine ?? parsed.line;
+  const column = hashLine === undefined ? parsed.column : undefined;
+  return {
+    path: parsed.path,
+    line,
+    lineEnd,
+    column,
+    displayPath: formatTargetDisplayPath({
+      path: parsed.path,
+      line,
+      lineEnd,
+      column,
+    }),
+  };
 }
 
 /**
@@ -101,52 +213,68 @@ function localTextFileApiUrl(
   path: string,
   line?: number,
   column?: number,
+  lineEnd?: number,
 ): string {
   const params = new URLSearchParams({ path: path.trim() });
   if (line !== undefined) params.set("line", String(line));
+  if (lineEnd !== undefined) params.set("lineEnd", String(lineEnd));
   if (column !== undefined) params.set("column", String(column));
   return `/api/local-file?${params.toString()}`;
 }
 
 /**
  * Render a local media file as a clickable placeholder link.
- * The client intercepts clicks on .local-media-link to open a modal.
+ * The client intercepts clicks on .local-media-link to open a preview.
  */
 function renderLocalMediaLink(
   path: string,
   label: string,
   mediaType: "image" | "video",
   labelIsHtml = false,
+  title?: string | null,
 ): string {
-  const apiUrl = escapeHtml(localMediaApiUrl(path));
+  const trimmedPath = path.trim();
+  const apiUrl = escapeHtml(localMediaApiUrl(trimmedPath));
   const escapedLabel = labelIsHtml
     ? label
-    : escapeHtml(label || getPathBasename(path.trim()));
-  return `<a href="${apiUrl}" class="local-media-link" data-media-type="${mediaType}">${escapedLabel}<span class="local-media-type">(${mediaType})</span></a>`;
+    : escapeHtml(label || getPathBasename(trimmedPath));
+  const titleAttr = ` title="${escapeHtml(title || trimmedPath)}"`;
+  return `<a href="${apiUrl}" class="local-media-link" data-media-type="${mediaType}" data-file-path="${escapeHtml(trimmedPath)}"${titleAttr}>${escapedLabel}<span class="local-media-type">(${mediaType})</span></a>`;
 }
 
 /**
- * Render a local text file link without routing it through the media endpoint.
- * The client maps project-local paths to FileViewer and can fetch other
- * local text files through /api/local-file without a project or session scope.
+ * Render a local file link without routing it through the media endpoint.
+ * The client rewrites `.local-file-link` hrefs to the standalone FilePage
+ * (respecting basePath) and intercepts left clicks to open the side FileViewer.
  */
 function renderLocalTextFileLink(
   rawPath: string,
   renderedText: string,
   title?: string | null,
+  location?: { line?: number; lineEnd?: number; column?: number },
 ): string {
   const parsed = parseLineColumn(rawPath.trim());
+  const line = location?.line ?? parsed.line;
+  const lineEnd = location?.lineEnd;
+  const column = location?.column ?? parsed.column;
   const apiUrl = escapeHtml(
-    localTextFileApiUrl(parsed.path, parsed.line, parsed.column),
+    localTextFileApiUrl(parsed.path, line, column, lineEnd),
   );
   const dataAttrs = [
     `data-file-path="${escapeHtml(parsed.path)}"`,
-    parsed.line !== undefined ? `data-line="${parsed.line}"` : "",
-    parsed.column !== undefined ? `data-column="${parsed.column}"` : "",
+    line !== undefined ? `data-line="${line}"` : "",
+    lineEnd !== undefined ? `data-line-end="${lineEnd}"` : "",
+    column !== undefined ? `data-column="${column}"` : "",
   ]
     .filter(Boolean)
     .join(" ");
-  const titleAttr = ` title="${escapeHtml(title || rawPath)}"`;
+  const fallbackTitle = formatTargetDisplayPath({
+    path: parsed.path,
+    line,
+    lineEnd,
+    column,
+  });
+  const titleAttr = ` title="${escapeHtml(title || fallbackTitle)}"`;
   return `<a href="${apiUrl}" class="local-file-link" ${dataAttrs}${titleAttr}>${renderedText}</a>`;
 }
 
@@ -253,6 +381,7 @@ const MARKDOWN_SANITIZE_OPTIONS = {
       "data-media-type",
       "data-file-path",
       "data-line",
+      "data-line-end",
       "data-column",
     ],
     code: ["class"],
@@ -295,6 +424,24 @@ function sanitizeResolvedImageUrl(url: string): string | null {
 function createRenderer(
   options: SafeMarkdownOptions = {},
 ): RendererObject<string, string> {
+  // Prevent nested <a> tags when link labels themselves look like file paths
+  // (e.g. `[src/app.ts](file:///repo/src/app.ts)` or ``[`src/app.ts`](...)``).
+  let insideLink = 0;
+
+  const renderInlineLabel = (
+    parser: RendererThis<string, string>["parser"],
+    tokens: Tokens.Link["tokens"],
+    fallbackText: string,
+  ): string => {
+    insideLink += 1;
+    try {
+      const html = parser.parseInline(tokens);
+      return html || escapeHtml(fallbackText);
+    } finally {
+      insideLink -= 1;
+    }
+  };
+
   return {
     code({ text, lang, escaped }: Tokens.Code) {
       // Marked's default renderer appends a newline that copy controls include.
@@ -325,39 +472,77 @@ function createRenderer(
       if ("tokens" in token && token.tokens) {
         return this.parser.parseInline(token.tokens);
       }
+      if (insideLink > 0) {
+        return escapeHtml(token.text);
+      }
       return renderTextWithFileLinks(token.text, options.linkStyle);
     },
     codespan({ text }: Tokens.Codespan) {
+      if (insideLink > 0) {
+        return `<code>${escapeHtml(text)}</code>`;
+      }
       return renderCodespan(text, options.linkStyle);
     },
     link(this: RendererThis<string, string>, token: Tokens.Link) {
       const { title } = token;
-      const href = normalizeLocalHref(token.href);
+      const absoluteTarget = parseAbsoluteLocalTarget(token.href);
       if (options.linkStyle === "document") {
-        return renderDocumentLink(this.parser.parseInline(token.tokens), token);
+        const renderedLabel = renderInlineLabel(
+          this.parser,
+          token.tokens,
+          token.text,
+        );
+        return renderDocumentLink(renderedLabel, token, absoluteTarget);
       }
-      // Add navigation to the original source instead of replacing it with
-      // the label: destinations, titles and inline syntax stay visible.
+
+      // Local file links (absolute paths, `file://` URLs, and project-relative
+      // paths) render with a clean readable label; the full destination stays
+      // on `title` and `data-file-path` so chat output stays uncluttered.
+      if (absoluteTarget) {
+        const renderedLabel = renderInlineLabel(
+          this.parser,
+          token.tokens,
+          getPathBasename(absoluteTarget.path),
+        );
+        const mediaType = getMediaPreviewKind(absoluteTarget.path);
+        if (mediaType) {
+          return renderLocalMediaLink(
+            absoluteTarget.path,
+            renderedLabel,
+            mediaType,
+            true,
+            title ?? absoluteTarget.displayPath,
+          );
+        }
+        return renderLocalTextFileLink(
+          absoluteTarget.path,
+          renderedLabel,
+          title ?? absoluteTarget.displayPath,
+          absoluteTarget,
+        );
+      }
+
+      const relativeTarget = parseRelativeFileTarget(token.href);
+      if (relativeTarget) {
+        const renderedLabel = renderInlineLabel(
+          this.parser,
+          token.tokens,
+          getPathBasename(relativeTarget.path),
+        );
+        return renderLocalTextFileLink(
+          relativeTarget.path,
+          renderedLabel,
+          title ?? relativeTarget.displayPath,
+          relativeTarget,
+        );
+      }
+
+      // External and unsupported links keep the original source visible so
+      // destinations, titles, and unparsed syntax are never silently hidden.
       const source = getLinkSource(token);
       const renderedText = escapeHtml(source);
-      // Check for local file paths first — rewrite to clickable media placeholder
-      if (isLocalFilePath(href)) {
-        const mediaType = getMediaPreviewKind(href.trim());
-        if (mediaType) {
-          return renderLocalMediaLink(href, source, mediaType);
-        }
-        return renderLocalTextFileLink(href, renderedText, title);
-      }
-
-      const relativePath = getRelativeFilePath(href);
-      if (relativePath) {
-        return renderLocalTextFileLink(relativePath, renderedText, title);
-      }
-
-      const safeHref = sanitizeUrl(href);
+      const safeHref = sanitizeUrl(token.href);
       if (!safeHref) {
-        // An unsupported destination must not erase the original path/URL.
-        // Escape the entire token so unsafe protocols remain inert text.
         return renderedText;
       }
 
@@ -367,38 +552,44 @@ function createRenderer(
     },
     image(token: Tokens.Image) {
       const { title, text } = token;
-      const href = normalizeLocalHref(token.href);
       const documentStyle = options.linkStyle === "document";
-      // Check for local file paths first — rewrite to clickable media placeholder
-      if (isLocalFilePath(href)) {
-        const mediaType = getMediaPreviewKind(href.trim());
+      const absoluteTarget = parseAbsoluteLocalTarget(token.href);
+      if (absoluteTarget) {
+        const mediaType = getMediaPreviewKind(absoluteTarget.path);
         if (mediaType) {
+          if (insideLink > 0)
+            return escapeHtml(text || getPathBasename(absoluteTarget.path));
           return renderLocalMediaLink(
-            href,
-            documentStyle ? text : getLinkSource(token),
+            absoluteTarget.path,
+            text || getPathBasename(absoluteTarget.path),
             mediaType,
+            false,
+            title ?? absoluteTarget.displayPath,
           );
         }
         return escapeHtml(
           documentStyle
-            ? text || getPathBasename(href.trim())
+            ? text || getPathBasename(absoluteTarget.path)
             : getLinkSource(token),
         );
       }
 
       const safeSrc =
-        sanitizeUrl(href, ALLOWED_IMAGE_PROTOCOLS) ??
+        sanitizeUrl(token.href, ALLOWED_IMAGE_PROTOCOLS) ??
         (options.resolveImageUrl
-          ? sanitizeResolvedImageUrl(options.resolveImageUrl(href) ?? "")
+          ? sanitizeResolvedImageUrl(options.resolveImageUrl(token.href) ?? "")
           : null);
       if (!safeSrc) {
         if (documentStyle) return escapeHtml(text);
-        const relativePath = getRelativeFilePath(href);
-        if (relativePath) {
+        const relativeTarget = parseRelativeFileTarget(token.href);
+        if (relativeTarget) {
+          if (insideLink > 0)
+            return escapeHtml(text || getPathBasename(relativeTarget.path));
           return renderLocalTextFileLink(
-            relativePath,
-            escapeHtml(getLinkSource(token)),
-            title,
+            relativeTarget.path,
+            escapeHtml(text || getPathBasename(relativeTarget.path)),
+            title ?? relativeTarget.displayPath,
+            relativeTarget,
           );
         }
         return escapeHtml(getLinkSource(token));
@@ -413,17 +604,31 @@ function createRenderer(
 }
 
 /** Standard Markdown link rendering for previewed documents. */
-function renderDocumentLink(renderedLabel: string, token: Tokens.Link): string {
+function renderDocumentLink(
+  renderedLabel: string,
+  token: Tokens.Link,
+  absoluteTarget: ParsedLocalTarget | null,
+): string {
   const { title } = token;
-  const href = normalizeLocalHref(token.href);
-  if (isLocalFilePath(href)) {
-    const mediaType = getMediaPreviewKind(href.trim());
+  if (absoluteTarget) {
+    const mediaType = getMediaPreviewKind(absoluteTarget.path);
     if (mediaType) {
-      return renderLocalMediaLink(href, token.text, mediaType);
+      return renderLocalMediaLink(
+        absoluteTarget.path,
+        renderedLabel || escapeHtml(getPathBasename(absoluteTarget.path)),
+        mediaType,
+        true,
+        title ?? absoluteTarget.displayPath,
+      );
     }
-    return renderLocalTextFileLink(href, renderedLabel, title);
+    return renderLocalTextFileLink(
+      absoluteTarget.path,
+      renderedLabel || escapeHtml(getPathBasename(absoluteTarget.path)),
+      title ?? absoluteTarget.displayPath,
+      absoluteTarget,
+    );
   }
-  const safeHref = sanitizeUrl(href);
+  const safeHref = sanitizeUrl(token.href);
   if (!safeHref) return renderedLabel;
   const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
   return `<a href="${escapeHtml(safeHref)}"${titleAttr}>${renderedLabel}</a>`;

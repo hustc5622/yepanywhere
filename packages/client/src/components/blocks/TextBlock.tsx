@@ -14,14 +14,17 @@ import {
 } from "react";
 import { useOptionalSessionMetadata } from "../../contexts/SessionMetadataContext";
 import { useStreamingMarkdownContext } from "../../contexts/StreamingMarkdownContext";
+import { useOptionalSwarmBoard } from "../../contexts/SwarmBoardContext";
+import { useLocalFileLinks } from "../../hooks/useLocalFileLinks";
 import { useMarkdownCodeCopy } from "../../hooks/useMarkdownCodeCopy";
 import { useStreamingMarkdown } from "../../hooks/useStreamingMarkdown";
 import { useOptionalI18n } from "../../i18n";
 import { splitTextWithFilePaths } from "../../lib/filePathDetection";
 import {
-  extractFileLinkTarget,
+  type SessionPathContext,
   filePageUrl,
   fileRefFromPath,
+  hydrateLocalFileLinks,
 } from "../../lib/fileRef";
 import { useFilePreview } from "../FilePreviewPanel";
 import {
@@ -39,33 +42,15 @@ interface Props {
   augmentHtml?: string;
 }
 
-function isModifiedClick(e: React.MouseEvent): boolean {
-  return e.metaKey || e.ctrlKey || e.shiftKey || e.altKey;
-}
-
-/**
- * A drag that selects text inside a link ends with a click on that link.
- * Treat it as a selection gesture so the user can copy the text instead of
- * being navigated away.
- */
-function isSelectingWithin(element: Element): boolean {
-  const selection = window.getSelection?.();
-  if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
-    return false;
-  }
-  if (!selection.toString().trim()) return false;
-  for (let i = 0; i < selection.rangeCount; i++) {
-    if (selection.getRangeAt(i).intersectsNode(element)) return true;
-  }
-  return false;
-}
-
 /**
  * Plain-text fallback (no server augment): link the same paths the server
  * markdown renderer links, using the same classes so one click handler
  * serves both.
  */
-function renderPlainTextWithFileLinks(text: string): React.ReactNode {
+function renderPlainTextWithFileLinks(
+  text: string,
+  sessionMetadata: SessionPathContext | null,
+): React.ReactNode {
   return splitTextWithFilePaths(text).map((segment) => {
     if (segment.type === "text") {
       return segment.content;
@@ -73,14 +58,18 @@ function renderPlainTextWithFileLinks(text: string): React.ReactNode {
 
     const { filePath: path, match, startIndex, lineNumber } = segment.detected;
     if (!isPreviewLinkablePath(path)) return match;
+    const ref = fileRefFromPath(path, sessionMetadata, { lineNumber });
+    const href = filePageUrl(ref);
     const mediaType = path.startsWith("/") ? getMediaPreviewKind(path) : null;
     if (mediaType) {
       return (
         <a
           key={`${path}-${startIndex}`}
-          href={`/api/local-image?path=${encodeURIComponent(path)}`}
+          href={href}
           className="local-media-link"
           data-media-type={mediaType}
+          data-file-path={path}
+          title={match}
         >
           {match}
           <span className="local-media-type">({mediaType})</span>
@@ -90,7 +79,7 @@ function renderPlainTextWithFileLinks(text: string): React.ReactNode {
     return (
       <a
         key={`${path}-${startIndex}`}
-        href={`/api/local-file?path=${encodeURIComponent(path)}`}
+        href={href}
         className="local-file-link"
         data-file-path={path}
         data-line={lineNumber}
@@ -102,6 +91,13 @@ function renderPlainTextWithFileLinks(text: string): React.ReactNode {
   });
 }
 
+const AGY_OPEN_BOARD_PROMPT =
+  "Run /swarm board (default shortcut alt+s) to open the live board.";
+const AGY_OPEN_BOARD_TEXT_RE =
+  /(?:^|\r?\n)[ \t]*Run \/swarm board \(default shortcut alt\+s\) to open the live board\.[ \t]*(?=\r?\n|$)/gu;
+const AGY_OPEN_BOARD_HTML_RE =
+  /<p>\s*Run \/swarm board \(default shortcut alt\+s\) to open the live board\.\s*<\/p>/giu;
+
 export const TextBlock = memo(function TextBlock({
   text,
   isStreaming = false,
@@ -111,13 +107,33 @@ export const TextBlock = memo(function TextBlock({
   augmentHtml,
 }: Props) {
   const i18n = useOptionalI18n();
+  const swarmBoard = useOptionalSwarmBoard();
   const { openFile, filePreview } = useFilePreview();
   const blockRef = useRef<HTMLDivElement | null>(null);
   const handleCodeBlockCopyClick = useMarkdownCodeCopy(blockRef);
   const sessionMetadata = useOptionalSessionMetadata();
+
+  const hasSwarmOpenBoardLine = Boolean(
+    swarmBoard && text.includes(AGY_OPEN_BOARD_PROMPT),
+  );
+  const effectiveText = useMemo(
+    () =>
+      hasSwarmOpenBoardLine
+        ? text.replace(AGY_OPEN_BOARD_TEXT_RE, "").trimEnd()
+        : text,
+    [hasSwarmOpenBoardLine, text],
+  );
+  const effectiveAugmentHtml = useMemo(
+    () =>
+      hasSwarmOpenBoardLine && augmentHtml
+        ? augmentHtml.replace(AGY_OPEN_BOARD_HTML_RE, "").trim()
+        : augmentHtml,
+    [hasSwarmOpenBoardLine, augmentHtml],
+  );
+
   const benchmarkEval = useMemo(
-    () => parseBenchmarkEvalResultBlock(text),
-    [text],
+    () => parseBenchmarkEvalResultBlock(effectiveText),
+    [effectiveText],
   );
 
   // Streaming markdown hook for server-rendered content
@@ -157,42 +173,19 @@ export const TextBlock = memo(function TextBlock({
     return unregister;
   }, [isStreaming, streamingContext, streamingMarkdown, streamingMessageId]);
 
-  // Firefox ignores `-webkit-user-drag`; mark links non-draggable on press so
-  // a drag starting on link text extends a selection there too.
-  const handleMouseDown = useCallback((e: React.MouseEvent) => {
-    const anchor = (e.target as HTMLElement).closest?.("a[href]");
-    if (anchor && anchor.getAttribute("draggable") !== "false") {
-      anchor.setAttribute("draggable", "false");
-    }
-  }, []);
+  const { handleClick: handleLocalFileClick, handleMouseDown } =
+    useLocalFileLinks(blockRef, {
+      context: sessionMetadata,
+      onOpen: openFile,
+      contentKey: effectiveAugmentHtml,
+    });
 
   const handleClick = useCallback(
     (e: React.MouseEvent) => {
       if (handleCodeBlockCopyClick(e)) return;
-
-      const anchor = (e.target as HTMLElement).closest?.("a[href]");
-      if (anchor && isSelectingWithin(anchor)) {
-        e.preventDefault();
-        e.stopPropagation();
-        return;
-      }
-
-      if (!(anchor instanceof HTMLAnchorElement)) return;
-      const linkTarget = extractFileLinkTarget(anchor);
-      if (!linkTarget) return;
-      e.preventDefault();
-      e.stopPropagation();
-
-      const ref = fileRefFromPath(linkTarget.path, sessionMetadata, {
-        lineNumber: linkTarget.lineNumber,
-      });
-      if (isModifiedClick(e)) {
-        window.open(filePageUrl(ref), "_blank");
-        return;
-      }
-      openFile(ref);
+      handleLocalFileClick(e);
     },
-    [handleCodeBlockCopyClick, openFile, sessionMetadata],
+    [handleCodeBlockCopyClick, handleLocalFileClick],
   );
 
   const showStreamingContent = isStreaming && useStreamingContent;
@@ -207,17 +200,22 @@ export const TextBlock = memo(function TextBlock({
     null,
   );
   const showAugmentHost =
-    !showStreamingContent && !benchmarkEval && augmentHtml;
+    !showStreamingContent && !benchmarkEval && Boolean(effectiveAugmentHtml);
   // biome-ignore lint/correctness/useExhaustiveDependencies: showAugmentHost re-runs this when the branch (and therefore the host node) changes
   useLayoutEffect(() => {
     const host = augmentHostRef.current;
-    if (!host || !augmentHtml) return;
+    if (!host || !effectiveAugmentHtml) return;
     const applied = appliedAugmentRef.current;
-    if (applied && applied.host === host && applied.html === augmentHtml)
+    if (
+      applied &&
+      applied.host === host &&
+      applied.html === effectiveAugmentHtml
+    )
       return;
-    host.innerHTML = augmentHtml;
-    appliedAugmentRef.current = { host, html: augmentHtml };
-  }, [augmentHtml, showAugmentHost]);
+    host.innerHTML = effectiveAugmentHtml;
+    hydrateLocalFileLinks(host, sessionMetadata);
+    appliedAugmentRef.current = { host, html: effectiveAugmentHtml };
+  }, [effectiveAugmentHtml, showAugmentHost, sessionMetadata]);
 
   // Anchor to the actual prose tail, including nested lists/code, rather than
   // the outer HTML host (whose ::after creates a separate empty line).
@@ -312,15 +310,29 @@ export const TextBlock = memo(function TextBlock({
       {!showStreamingContent &&
         (benchmarkEval ? (
           <BenchmarkEvalResult block={benchmarkEval} />
-        ) : augmentHtml ? (
+        ) : effectiveAugmentHtml ? (
           // Content is written by the layout effect above (see why there).
           <div ref={augmentHostRef} className="text-block-markdown" />
-        ) : (
+        ) : effectiveText ? (
           // Plain text fallback (no server augment available)
           <p className="text-block-plain">
-            {renderPlainTextWithFileLinks(text)}
+            {renderPlainTextWithFileLinks(effectiveText, sessionMetadata)}
           </p>
-        ))}
+        ) : null)}
+      {hasSwarmOpenBoardLine && swarmBoard && (
+        <div className="swarm-open-board-cta">
+          <button
+            type="button"
+            className="display-swarm-btn display-swarm-btn--primary swarm-open-board-inline-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              swarmBoard.openBoard();
+            }}
+          >
+            {i18n?.t("swarmOpenLiveBoard") ?? "Open live Swarm board"}
+          </button>
+        </div>
+      )}
       {filePreview}
     </div>
   );

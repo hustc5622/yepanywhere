@@ -1,3 +1,4 @@
+import { MarkdownHtmlBlock } from "../../MarkdownHtmlBlock";
 import type {
   ExitPlanModeInput,
   ExitPlanModeResult,
@@ -20,9 +21,7 @@ function PlanContent({
   renderedHtml,
 }: { plan?: string; renderedHtml?: string }) {
   if (renderedHtml) {
-    // Server-rendered HTML with shiki syntax highlighting
-    // biome-ignore lint/security/noDangerouslySetInnerHtml: server-rendered markdown is safe
-    return <div dangerouslySetInnerHTML={{ __html: renderedHtml }} />;
+    return <MarkdownHtmlBlock html={renderedHtml} />;
   }
 
   // Fallback to plain text when server-rendered HTML is not available

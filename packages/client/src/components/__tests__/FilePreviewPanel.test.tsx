@@ -150,7 +150,9 @@ describe("unified file preview", () => {
       </I18nProvider>,
     );
 
-    fireEvent.click(await screen.findByRole("link", { name: "next" }));
+    const nextLink = await screen.findByRole("link", { name: "next" });
+    expect(nextLink.getAttribute("href")).toBe("/file?path=%2Fdocs%2Fnext.md");
+    fireEvent.click(nextLink);
     expect(await screen.findByText("second page")).toBeTruthy();
     expect(getFilePreview).toHaveBeenLastCalledWith(
       { path: "/docs/next.md", projectId: undefined },

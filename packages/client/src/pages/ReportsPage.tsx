@@ -18,15 +18,23 @@ import {
 import { createPortal } from "react-dom";
 import { useSearchParams } from "react-router-dom";
 import { api, getDesktopAuthToken } from "../api/client";
+import { useFilePreview } from "../components/FilePreviewPanel";
 import { PageHeader } from "../components/PageHeader";
 import { Skeleton } from "../components/Skeleton";
 import { Modal } from "../components/ui/Modal";
 import { useToastContext } from "../contexts/ToastContext";
 import { useHideSplashOnReady } from "../hooks/useHideSplashOnReady";
+import { isModifiedClick, isSelectingWithin } from "../hooks/useLocalFileLinks";
 import { useI18n } from "../i18n";
 import { useNavigationLayout } from "../layouts";
 import { writeClipboardText } from "../lib/clipboard";
 import { formatSmartTime } from "../lib/datetime";
+import {
+  extractFileLinkTarget,
+  filePageUrl,
+  fileRefFromPath,
+  hydrateLocalFileLinks,
+} from "../lib/fileRef";
 import {
   applyReportCommentHighlights,
   createReportCommentAnchor,
@@ -552,6 +560,8 @@ export function ReportsPage() {
       anchor.target = "_blank";
       anchor.rel = "noreferrer";
     }
+
+    hydrateLocalFileLinks(article);
   }, [headings, renderedHtml]);
 
   useEffect(() => {
@@ -657,13 +667,38 @@ export function ReportsPage() {
     [comments, openComment],
   );
 
+  const { openFile, filePreview } = useFilePreview();
+
   const handleArticleClick = useCallback(
     (event: ReactMouseEvent<HTMLElement>) => {
-      if (!openCommentFromHighlight(event.target)) return;
+      if (openCommentFromHighlight(event.target)) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+
+      const anchor = (event.target as HTMLElement).closest?.("a[href]");
+      if (anchor && isSelectingWithin(anchor)) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      if (!(anchor instanceof HTMLAnchorElement)) return;
+      const target = extractFileLinkTarget(anchor);
+      if (!target) return;
       event.preventDefault();
       event.stopPropagation();
+      const ref = fileRefFromPath(target.path, null, {
+        lineNumber: target.lineNumber,
+        lineEnd: target.lineEnd,
+      });
+      if (isModifiedClick(event)) {
+        window.open(filePageUrl(ref), "_blank");
+        return;
+      }
+      openFile(ref);
     },
-    [openCommentFromHighlight],
+    [openCommentFromHighlight, openFile],
   );
 
   const handleArticleKeyDown = useCallback(
@@ -1338,6 +1373,7 @@ export function ReportsPage() {
           </div>
         </main>
       </div>
+      {filePreview}
     </div>
   );
 }

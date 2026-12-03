@@ -14,16 +14,19 @@ import {
 } from "react";
 import { type ApiError, api } from "../api/client";
 import { useOptionalSessionMetadata } from "../contexts/SessionMetadataContext";
+import { isModifiedClick, isSelectingWithin } from "../hooks/useLocalFileLinks";
 import { useI18n } from "../i18n";
 import { writeClipboardText } from "../lib/clipboard";
 import { delimiterForPath, parseDelimitedText } from "../lib/delimitedText";
 import {
   type FileRef,
   type FileSnapshot,
+  type SessionPathContext,
   extractFileLinkTarget,
   filePageUrl,
   fileRawUrl,
   fileRefFromPath,
+  hydrateLocalFileLinks,
 } from "../lib/fileRef";
 import { OfficeView } from "./OfficeView";
 
@@ -233,6 +236,7 @@ interface TextViewProps {
   lineNumber?: number;
   lineEnd?: number;
   onLinkClick?: (event: React.MouseEvent) => void;
+  linkContext?: SessionPathContext | null;
   /** CSV/TSV files offer a table view. */
   tableDelimiter?: "," | "\t" | null;
 }
@@ -297,6 +301,7 @@ function TextView({
   lineNumber,
   lineEnd,
   onLinkClick,
+  linkContext,
   tableDelimiter,
 }: TextViewProps) {
   const { t } = useI18n();
@@ -311,8 +316,16 @@ function TextView({
   );
   const showPreview = mode !== "source";
   const codeRef = useRef<HTMLDivElement>(null);
+  const previewRef = useRef<HTMLDivElement>(null);
   const highlightStart = lineNumber ?? 0;
   const highlightEnd = lineEnd ?? highlightStart;
+
+  useLayoutEffect(() => {
+    if (mode !== "preview" || !renderedMarkdownHtml || !previewRef.current) {
+      return;
+    }
+    hydrateLocalFileLinks(previewRef.current, linkContext);
+  }, [mode, renderedMarkdownHtml, linkContext]);
 
   // Mark and reveal the targeted lines in either rendering.
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-run when the rendered body changes
@@ -372,7 +385,11 @@ function TextView({
       <>
         {toggle}
         {/* biome-ignore lint/a11y/useKeyWithClickEvents: intercepts file links inside the rendered document */}
-        <div className="markdown-preview" onClick={onLinkClick}>
+        <div
+          ref={previewRef}
+          className="markdown-preview"
+          onClick={onLinkClick}
+        >
           <div
             className="markdown-rendered"
             // biome-ignore lint/security/noDangerouslySetInnerHtml: server-rendered sanitized HTML
@@ -437,11 +454,13 @@ function SnapshotView({
   snapshot,
   fileRef,
   alt,
+  onLinkClick,
+  linkContext,
 }: {
   snapshot: FileSnapshot;
   fileRef: FileRef;
   alt: string;
-}) {
+} & Pick<TextViewProps, "onLinkClick" | "linkContext">) {
   if (snapshot.kind === "image") {
     return (
       <div className="file-viewer-image">
@@ -464,6 +483,8 @@ function SnapshotView({
         renderedMarkdownHtml={snapshot.renderedMarkdownHtml}
         lineNumber={fileRef.lineNumber}
         lineEnd={fileRef.lineEnd}
+        onLinkClick={onLinkClick}
+        linkContext={linkContext}
         tableDelimiter={delimiterForPath(fileRef.path)}
       />
     </>
@@ -667,25 +688,40 @@ export const FileViewer = memo(function FileViewer({
     window.open(filePageUrl(fileRef), "_blank");
   }, [fileRef]);
 
+  const linkContext = useMemo<SessionPathContext>(
+    () => ({
+      projectId,
+      projectPath: sessionMetadata?.projectPath ?? null,
+    }),
+    [projectId, sessionMetadata?.projectPath],
+  );
+
   const handleLinkClick = useCallback(
     (event: React.MouseEvent) => {
       const anchor = (event.target as HTMLElement).closest?.(
-        "a.local-file-link, a.local-media-link",
+        "a[href]",
       ) as HTMLAnchorElement | null;
       if (!anchor) return;
+      if (isSelectingWithin(anchor)) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       const target = extractFileLinkTarget(anchor);
       if (!target) return;
       event.preventDefault();
       event.stopPropagation();
-      const next = fileRefFromPath(
-        target.path,
-        { projectId, projectPath: null },
-        { lineNumber: target.lineNumber },
-      );
-      if (onNavigate) onNavigate(next);
-      else window.open(filePageUrl(next), "_blank");
+      const next = fileRefFromPath(target.path, linkContext, {
+        lineNumber: target.lineNumber,
+        lineEnd: target.lineEnd,
+      });
+      if (isModifiedClick(event) || !onNavigate) {
+        window.open(filePageUrl(next), "_blank");
+        return;
+      }
+      onNavigate(next);
     },
-    [onNavigate, projectId],
+    [linkContext, onNavigate],
   );
 
   const showingSnapshot = !!snapshot && source === "snapshot";
@@ -811,6 +847,7 @@ export const FileViewer = memo(function FileViewer({
           lineNumber={fileRef.lineNumber ?? fileData.lineNumber}
           lineEnd={fileRef.lineEnd}
           onLinkClick={handleLinkClick}
+          linkContext={linkContext}
           tableDelimiter={delimiterForPath(path)}
         />
       );
@@ -933,7 +970,13 @@ export const FileViewer = memo(function FileViewer({
           </div>
         )}
         {showingSnapshot ? (
-          <SnapshotView snapshot={snapshot} fileRef={fileRef} alt={fileName} />
+          <SnapshotView
+            snapshot={snapshot}
+            fileRef={fileRef}
+            alt={fileName}
+            onLinkClick={handleLinkClick}
+            linkContext={linkContext}
+          />
         ) : (
           renderCurrent()
         )}

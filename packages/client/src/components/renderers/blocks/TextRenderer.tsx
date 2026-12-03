@@ -1,5 +1,8 @@
-import { useRef } from "react";
+import { useCallback, useRef } from "react";
+import { useOptionalSessionMetadata } from "../../../contexts/SessionMetadataContext";
+import { useLocalFileLinks } from "../../../hooks/useLocalFileLinks";
 import { useMarkdownCodeCopy } from "../../../hooks/useMarkdownCodeCopy";
+import { useFilePreview } from "../../FilePreviewPanel";
 import {
   BenchmarkEvalResult,
   parseBenchmarkEvalResultBlock,
@@ -18,7 +21,22 @@ interface TextBlock extends ContentBlock {
  */
 function TextRendererComponent({ block }: { block: TextBlock }) {
   const blockRef = useRef<HTMLDivElement | null>(null);
+  const sessionMetadata = useOptionalSessionMetadata();
+  const { openFile, filePreview } = useFilePreview();
   const handleCodeBlockCopyClick = useMarkdownCodeCopy(blockRef);
+  const { handleClick: handleLocalFileClick, handleMouseDown } =
+    useLocalFileLinks(blockRef, {
+      context: sessionMetadata,
+      onOpen: openFile,
+      contentKey: block._renderedHtml,
+    });
+  const handleClick = useCallback(
+    (e: React.MouseEvent) => {
+      if (handleCodeBlockCopyClick(e)) return;
+      handleLocalFileClick(e);
+    },
+    [handleCodeBlockCopyClick, handleLocalFileClick],
+  );
   const benchmarkEval = parseBenchmarkEvalResultBlock(block.text);
   if (benchmarkEval) {
     return (
@@ -36,14 +54,18 @@ function TextRendererComponent({ block }: { block: TextBlock }) {
   // Prefer server-rendered HTML if available
   if (block._renderedHtml) {
     return (
-      // biome-ignore lint/a11y/useKeyWithClickEvents: click handler delegates to real copy buttons only
-      <div
-        ref={blockRef}
-        className="text-block"
-        onClick={handleCodeBlockCopyClick}
-        // biome-ignore lint/security/noDangerouslySetInnerHtml: server-rendered markdown
-        dangerouslySetInnerHTML={{ __html: block._renderedHtml }}
-      />
+      <>
+        {/* biome-ignore lint/a11y/useKeyWithClickEvents: click handler delegates to copy buttons and local file links */}
+        <div
+          ref={blockRef}
+          className="text-block"
+          onClick={handleClick}
+          onMouseDown={handleMouseDown}
+          // biome-ignore lint/security/noDangerouslySetInnerHtml: server-rendered markdown
+          dangerouslySetInnerHTML={{ __html: block._renderedHtml }}
+        />
+        {filePreview}
+      </>
     );
   }
 

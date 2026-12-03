@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { ZodError } from "zod";
 import { useSchemaValidationContext } from "../../../contexts/SchemaValidationContext";
 import { validateToolResult } from "../../../lib/validateToolResult";
+import { MarkdownHtmlBlock } from "../../MarkdownHtmlBlock";
 import { SchemaWarning } from "../../SchemaWarning";
 import type { TaskOutputInput, TaskOutputResult, ToolRenderer } from "./types";
 
@@ -216,10 +217,9 @@ function TaskOutputToolResult({
             )}
           </div>
           {task._renderedOutputHtml ? (
-            <div
+            <MarkdownHtmlBlock
               className="taskoutput-markdown markdown-rendered"
-              // biome-ignore lint/security/noDangerouslySetInnerHtml: server-rendered sanitized markdown HTML
-              dangerouslySetInnerHTML={{ __html: task._renderedOutputHtml }}
+              html={task._renderedOutputHtml}
             />
           ) : task.output ? (
             <>

@@ -131,6 +131,7 @@ export function filePreviewApiPath(ref: FileRef, highlight: boolean): string {
 export function filePageRoute(ref: FileRef): string {
   const params = fsQuery(ref);
   if (ref.lineNumber !== undefined) params.set("line", String(ref.lineNumber));
+  if (ref.lineEnd !== undefined) params.set("lineEnd", String(ref.lineEnd));
   return `/file?${params.toString()}`;
 }
 
@@ -152,35 +153,108 @@ export function sameFileRef(a: FileRef, b: FileRef): boolean {
   );
 }
 
+export interface ExtractedFileLinkTarget {
+  path: string;
+  lineNumber?: number;
+  lineEnd?: number;
+}
+
+function parseOptionalInt(
+  value: string | null | undefined,
+): number | undefined {
+  if (!value) return undefined;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
 /** Target of a server-rendered `.local-file-link` / `.local-media-link`. */
 export function extractFileLinkTarget(
   anchor: HTMLAnchorElement,
-): { path: string; lineNumber?: number } | null {
+): ExtractedFileLinkTarget | null {
   const datasetPath = anchor.dataset.filePath;
   if (datasetPath) {
-    const line = Number.parseInt(anchor.dataset.line ?? "", 10);
     return {
       path: datasetPath,
-      lineNumber: Number.isFinite(line) ? line : undefined,
+      lineNumber: parseOptionalInt(anchor.dataset.line),
+      lineEnd: parseOptionalInt(anchor.dataset.lineEnd),
     };
   }
   const href = anchor.getAttribute("href");
   if (!href) return null;
   try {
-    const url = new URL(href, "http://localhost");
+    const documentUrl = new URL(anchor.ownerDocument.URL);
+    const base =
+      documentUrl.origin === "null" ? "http://localhost" : documentUrl.origin;
+    const url = new URL(href, base);
+    if (url.origin !== base) return null;
     const isLocalFile = url.pathname.endsWith("/api/local-file");
     const isLocalMedia = url.pathname.endsWith("/api/local-image");
     const isFsRaw = url.pathname.endsWith("/api/fs/raw");
-    if (!isLocalFile && !isLocalMedia && !isFsRaw) return null;
+    const isFilePage =
+      (anchor.classList.contains("local-file-link") ||
+        anchor.classList.contains("local-media-link")) &&
+      (url.pathname === "/file" || url.pathname.endsWith("/file"));
+    if (!isLocalFile && !isLocalMedia && !isFsRaw && !isFilePage) return null;
     const path = url.searchParams.get("path");
     if (!path) return null;
     if (isLocalMedia) {
       const parsed = parseLineColumn(path);
       return { path: parsed.path, lineNumber: parsed.line };
     }
-    const line = Number.parseInt(url.searchParams.get("line") ?? "", 10);
-    return { path, lineNumber: Number.isFinite(line) ? line : undefined };
+    return {
+      path,
+      lineNumber: parseOptionalInt(url.searchParams.get("line")),
+      lineEnd: parseOptionalInt(url.searchParams.get("lineEnd")),
+    };
   } catch {
     return null;
+  }
+}
+
+const LOCAL_FILE_LINK_SELECTOR =
+  "a.local-file-link, a.local-media-link, a[href*='/api/local-file'], a[href*='/api/local-image']";
+
+/**
+ * Rewrite server-rendered local file/media `href` attributes to the real
+ * basePath-aware standalone `/file?path=...` viewer URL, resolving relative
+ * paths against the current session context when available.
+ *
+ * This ensures middle-click, right-click "Open in new tab", "Copy link
+ * address", hover previews, and non-intercepted navigations all land on the
+ * working FilePage instead of a bare `/api/local-file` URL (which 404s under
+ * a sub-path prefix like `/yep` and cannot render non-text files like PDFs).
+ */
+export function hydrateLocalFileLinks(
+  root: ParentNode,
+  context?: SessionPathContext | null,
+): void {
+  const anchors = root.querySelectorAll<HTMLAnchorElement>(
+    LOCAL_FILE_LINK_SELECTOR,
+  );
+  for (const anchor of anchors) {
+    const target = extractFileLinkTarget(anchor);
+    if (!target) continue;
+    // Preserve raw target metadata before mutating href so later re-hydrations
+    // (e.g. once sessionMetadata loads) resolve from the original path.
+    if (!anchor.dataset.filePath) {
+      anchor.dataset.filePath = target.path;
+    }
+    if (target.lineNumber !== undefined && !anchor.dataset.line) {
+      anchor.dataset.line = String(target.lineNumber);
+    }
+    if (target.lineEnd !== undefined && !anchor.dataset.lineEnd) {
+      anchor.dataset.lineEnd = String(target.lineEnd);
+    }
+    const ref = fileRefFromPath(target.path, context, {
+      lineNumber: target.lineNumber,
+      lineEnd: target.lineEnd,
+    });
+    const nextHref = filePageUrl(ref);
+    if (anchor.getAttribute("href") !== nextHref) {
+      anchor.setAttribute("href", nextHref);
+    }
+    if (!anchor.getAttribute("title")) {
+      anchor.setAttribute("title", ref.path);
+    }
   }
 }

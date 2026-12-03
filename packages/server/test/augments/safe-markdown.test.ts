@@ -83,13 +83,14 @@ describe("markdown content preservation", () => {
     "README.md",
     "Dockerfile",
   ])(
-    "renders %s as a local file link with its complete original source",
+    "renders %s as a local file link with a clean label and path tooltip",
     (path) => {
       const html = renderSafeMarkdown(`[完整验收记录](${path})`);
       expect(html).toContain('class="local-file-link"');
       expect(html).toContain(`data-file-path="${path}"`);
       expect(html).toContain(`title="${path}"`);
-      expect(html).toContain(`>[完整验收记录](${path})</a>`);
+      expect(html).toContain(">完整验收记录</a>");
+      expect(html).not.toContain(`[完整验收记录](${path})`);
     },
   );
 
@@ -98,10 +99,11 @@ describe("markdown content preservation", () => {
     expect(html).toContain('data-file-path="src/my file.ts"');
     expect(html).toContain('data-line="12"');
     expect(html).toContain('data-column="3"');
-    expect(html).toContain(">[源文件](src/my%20file.ts:12:3)</a>");
+    expect(html).toContain('title="src/my file.ts:12:3"');
+    expect(html).toContain(">源文件</a>");
   });
 
-  it("keeps link label markup, destination and title visible without nested formatting", () => {
+  it("keeps external link label markup, destination and title visible", () => {
     const source = '[**报告**](https://example.com/a_b?x=1&y=2 "报告标题")';
     const html = renderSafeMarkdown(source);
     expect(html).toBe(
@@ -119,12 +121,14 @@ describe("markdown content preservation", () => {
     );
   });
 
-  it("keeps the original source visible for clickable media links", () => {
+  it("renders clickable media links with clean formatted labels and path metadata", () => {
     const source = "[**截图**](/tmp/screen.png)";
     const html = renderSafeMarkdown(source);
     expect(html).toContain('class="local-media-link"');
-    expect(html).toContain(`>${source}<span`);
-    expect(html).not.toContain("<strong>");
+    expect(html).toContain('data-file-path="/tmp/screen.png"');
+    expect(html).toContain('title="/tmp/screen.png"');
+    expect(html).toContain("><strong>截图</strong><span");
+    expect(html).not.toContain("(/tmp/screen.png)");
   });
 
   it.each([
@@ -165,7 +169,8 @@ describe("markdown content preservation", () => {
   it("keeps relative image destinations available through the file viewer", () => {
     const html = renderSafeMarkdown("![截图](assets/screenshot.png)");
     expect(html).toContain('data-file-path="assets/screenshot.png"');
-    expect(html).toContain(">![截图](assets/screenshot.png)</a>");
+    expect(html).toContain('title="assets/screenshot.png"');
+    expect(html).toContain(">截图</a>");
   });
 
   it("preserves a caller's scoped image resolver", () => {
@@ -176,35 +181,73 @@ describe("markdown content preservation", () => {
     ).toBe('<p><img src="/api/reports/report-1/image" alt="截图" /></p>');
   });
 
-  it("keeps HTTP and absolute local links clickable", () => {
+  it("keeps HTTP links with source and local links with clean labels", () => {
     const html = renderSafeMarkdown(
       "[Run](https://example.com/runs/10577) [报告](/tmp/report.md)",
     );
     expect(html).toContain('href="https://example.com/runs/10577"');
     expect(html).toContain('data-file-path="/tmp/report.md"');
     expect(html).toContain(">[Run](https://example.com/runs/10577)</a>");
-    expect(html).toContain(">[报告](/tmp/report.md)</a>");
+    expect(html).toContain('title="/tmp/report.md">报告</a>');
   });
 
-  it("treats local file:// URLs as absolute local file links", () => {
+  it("treats local file:// URLs as absolute local file links with clean labels", () => {
     const source =
       "[下载简历.docx](<file:///Users/me/out/崔杰-简历%20v2.docx>)";
     const html = renderSafeMarkdown(source);
     expect(html).toContain('class="local-file-link"');
     expect(html).toContain('data-file-path="/Users/me/out/崔杰-简历 v2.docx"');
-    expect(html).toContain(
-      ">[下载简历.docx](&lt;file:///Users/me/out/崔杰-简历%20v2.docx&gt;)</a>",
+    expect(html).toContain('title="/Users/me/out/崔杰-简历 v2.docx"');
+    expect(html).toContain(">下载简历.docx</a>");
+    expect(html).not.toContain("file:///");
+
+    const pdf = renderSafeMarkdown(
+      "[崔杰-中科大-大模型评测.pdf](file:///Users/me/outputs/崔杰-中科大-大模型评测.pdf)",
     );
+    expect(pdf).toContain('class="local-file-link"');
+    expect(pdf).toContain(
+      'data-file-path="/Users/me/outputs/崔杰-中科大-大模型评测.pdf"',
+    );
+    expect(pdf).toContain(">崔杰-中科大-大模型评测.pdf</a>");
 
     const media = renderSafeMarkdown("[图](file://localhost/tmp/a.png)");
     expect(media).toContain('class="local-media-link"');
+    expect(media).toContain('data-file-path="/tmp/a.png"');
     expect(media).toContain("path=%2Ftmp%2Fa.png");
+    expect(media).toContain(">图<span");
 
     const doc = renderSafeMarkdown("[简历](file:///tmp/cv.docx)", {
       linkStyle: "document",
     });
     expect(doc).toContain('data-file-path="/tmp/cv.docx"');
     expect(doc).toContain(">简历</a>");
+  });
+
+  it("parses #L line and line-range anchors on local file links without nesting anchors", () => {
+    const fileUrl = renderSafeMarkdown(
+      "[`packages/server/src/app.ts`](file:///Users/me/repo/packages/server/src/app.ts#L10-L24)",
+    );
+    expect(fileUrl).toContain(
+      'data-file-path="/Users/me/repo/packages/server/src/app.ts"',
+    );
+    expect(fileUrl).toContain('data-line="10"');
+    expect(fileUrl).toContain('data-line-end="24"');
+    expect(fileUrl).toContain(
+      'title="/Users/me/repo/packages/server/src/app.ts:10-24"',
+    );
+    expect(fileUrl).toContain("><code>packages/server/src/app.ts</code></a>");
+    expect(fileUrl.match(/<a /g)).toHaveLength(1);
+
+    const relative = renderSafeMarkdown("[配置](src/config.ts#L42)");
+    expect(relative).toContain('data-file-path="src/config.ts"');
+    expect(relative).toContain('data-line="42"');
+    expect(relative).toContain(">配置</a>");
+
+    const dockerfile = renderSafeMarkdown(
+      "[Dockerfile](file:///repo/Dockerfile)",
+    );
+    expect(dockerfile).toContain('data-file-path="/repo/Dockerfile"');
+    expect(dockerfile).toContain(">Dockerfile</a>");
   });
 
   it.each(["[远程](file://server/share/a.docx)", "[目录](file:///tmp/dir)"])(
@@ -294,7 +337,7 @@ describe("file paths in prose and inline code (message style)", () => {
       'data-file-path="packages/server/src/app.ts" title="packages/server/src/app.ts"><code>packages/server/src/app.ts</code></a>',
     );
     expect(html).toContain(
-      'class="local-media-link" data-media-type="image"><code>/tmp/pw/c-1.png</code>',
+      'class="local-media-link" data-media-type="image" data-file-path="/tmp/pw/c-1.png" title="/tmp/pw/c-1.png"><code>/tmp/pw/c-1.png</code>',
     );
     expect(html).toContain("<code>README.md</code>");
     expect(html).toContain("<code>npm run build</code>");

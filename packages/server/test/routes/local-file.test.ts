@@ -129,7 +129,7 @@ describe("Local file routes", () => {
     }
   });
 
-  it("rejects unsupported local file extensions", async () => {
+  it("rejects unsupported local file extensions for API requests", async () => {
     const filePath = path.join(tempDir, "report.pdf");
     await writeFile(filePath, "%PDF-1.4");
 
@@ -143,5 +143,25 @@ describe("Local file routes", () => {
     await expect(response.json()).resolves.toEqual({
       error: "Not a supported local text file type",
     });
+  });
+
+  it("redirects direct browser navigations to the standalone file viewer with basePath", async () => {
+    const routes = createLocalFileRoutes({ basePath: "/yep" });
+    const filePath = path.join(tempDir, "resume.pdf");
+
+    const response = await routes.request(
+      `/?path=${encodeURIComponent(filePath)}&line=10&lineEnd=20`,
+      {
+        headers: {
+          Accept:
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+      },
+    );
+
+    expect(response.status).toBe(302);
+    expect(response.headers.get("location")).toBe(
+      `/yep/file?path=${encodeURIComponent(filePath)}&line=10&lineEnd=20`,
+    );
   });
 });

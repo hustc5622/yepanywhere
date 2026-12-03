@@ -23,6 +23,7 @@ export function FilePage() {
   const projectId =
     params.projectId ?? searchParams.get("projectId") ?? undefined;
   const line = Number.parseInt(searchParams.get("line") ?? "", 10);
+  const lineEnd = Number.parseInt(searchParams.get("lineEnd") ?? "", 10);
   const backTo = projectId ? `/projects/${projectId}` : "/projects";
   const backLabel = projectId
     ? t("fileBackToProject" as never)
@@ -46,6 +47,7 @@ export function FilePage() {
     path: filePath,
     ...(projectId && { projectId }),
     ...(Number.isFinite(line) && { lineNumber: line }),
+    ...(Number.isFinite(lineEnd) && { lineEnd }),
   };
 
   return (

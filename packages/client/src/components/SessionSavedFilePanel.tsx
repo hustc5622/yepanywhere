@@ -6,6 +6,7 @@ import type {
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import { useI18n } from "../i18n";
+import { MarkdownHtmlBlock } from "./MarkdownHtmlBlock";
 import { DetailPanel } from "./ui/DetailPanel";
 import "../styles/session-saved-file.css";
 
@@ -176,10 +177,9 @@ export function SessionSavedFilePanel({
           {data.binary ? (
             <p>{t("sessionSavedBinary")}</p>
           ) : data.renderedMarkdownHtml ? (
-            <div
+            <MarkdownHtmlBlock
               className="markdown-content"
-              // biome-ignore lint/security/noDangerouslySetInnerHtml: server uses the existing safe markdown renderer
-              dangerouslySetInnerHTML={{ __html: data.renderedMarkdownHtml }}
+              html={data.renderedMarkdownHtml}
             />
           ) : (
             <pre className="session-saved-source">{data.content}</pre>

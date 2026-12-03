@@ -17,6 +17,7 @@ import { ReportsPage } from "../ReportsPage";
 const mocks = vi.hoisted(() => ({
   getReports: vi.fn(),
   getReport: vi.fn(),
+  getFilePreview: vi.fn(),
   createReportComment: vi.fn(),
   updateReportComment: vi.fn(),
   uploadReport: vi.fn(),
@@ -31,6 +32,7 @@ vi.mock("../../api/client", () => ({
   api: {
     getReports: mocks.getReports,
     getReport: mocks.getReport,
+    getFilePreview: mocks.getFilePreview,
     createReportComment: mocks.createReportComment,
     updateReportComment: mocks.updateReportComment,
     uploadReport: mocks.uploadReport,
@@ -352,5 +354,42 @@ describe("ReportsPage document panel", () => {
     expect(mocks.writeClipboardText).toHaveBeenCalledWith(
       "![chart](assets/alpha/image.png)",
     );
+  });
+
+  it("rewrites local file link hrefs and opens them in the preview panel", async () => {
+    const pdfPath = "/Users/me/outputs/resume.pdf";
+    mocks.getReport.mockResolvedValue({
+      metadata: report,
+      content: `[resume.pdf](file://${pdfPath})`,
+      renderedHtml: `<p><a href="/api/local-file?path=${encodeURIComponent(pdfPath)}" class="local-file-link" data-file-path="${pdfPath}">resume.pdf</a></p>`,
+      comments: [],
+    });
+    mocks.getFilePreview.mockResolvedValue({
+      kind: "pdf",
+      metadata: {
+        path: pdfPath,
+        absolutePath: pdfPath,
+        size: 1024,
+        mimeType: "application/pdf",
+        isText: false,
+      },
+      rawUrl: `/api/fs/raw?path=${encodeURIComponent(pdfPath)}`,
+    });
+
+    renderPage();
+    const link = await screen.findByRole("link", { name: "resume.pdf" });
+    await waitFor(() => {
+      expect(link.getAttribute("href")).toBe(
+        `/file?path=${encodeURIComponent(pdfPath)}`,
+      );
+    });
+
+    fireEvent.click(link);
+    await waitFor(() => {
+      expect(mocks.getFilePreview).toHaveBeenCalledWith(
+        { path: pdfPath },
+        true,
+      );
+    });
   });
 });

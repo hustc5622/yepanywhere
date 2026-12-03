@@ -3,6 +3,7 @@ import type { ZodError } from "zod";
 import { useSchemaValidationContext } from "../../../contexts/SchemaValidationContext";
 import { useOptionalI18n } from "../../../i18n";
 import { validateToolResult } from "../../../lib/validateToolResult";
+import { MarkdownHtmlBlock } from "../../MarkdownHtmlBlock";
 import { SchemaWarning } from "../../SchemaWarning";
 import { DetailPanel } from "../../ui/DetailPanel";
 import type { ToolRenderer, WriteResult } from "./types";
@@ -193,10 +194,9 @@ function WriteModalContent({
       <div className="file-content-modal">
         {toggleButton}
         <div className="markdown-preview">
-          <div
+          <MarkdownHtmlBlock
             className="markdown-rendered"
-            // biome-ignore lint/security/noDangerouslySetInnerHtml: server-rendered HTML
-            dangerouslySetInnerHTML={{ __html: input._renderedMarkdownHtml }}
+            html={input._renderedMarkdownHtml}
           />
         </div>
       </div>
