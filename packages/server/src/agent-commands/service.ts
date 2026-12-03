@@ -5,8 +5,15 @@ import type {
 } from "@yep-anywhere/shared";
 import { readPiCommandCache } from "../sdk/providers/pi-command-cache.js";
 import { CodexSkillsLister, parseCodexSkillsResponse } from "./codex-skills.js";
-import { readAgentCommandCache } from "./command-cache.js";
-import { type SkillScanProvider, scanSkills } from "./skill-scanner.js";
+import {
+  type CachedAgentCommands,
+  readAgentCommandCacheEntry,
+} from "./command-cache.js";
+import {
+  type ScannedSkill,
+  type SkillScanProvider,
+  scanSkills,
+} from "./skill-scanner.js";
 
 /**
  * How each provider invokes a skill typed in the composer:
@@ -21,26 +28,49 @@ export const SKILL_COMMAND_PREFIX: Partial<Record<string, string>> = {
   agy: "",
 };
 
+/** Antigravity CLI's own `/` commands (kept distinct if a skill shares a name). */
+const AGY_BUILTIN_SLASH_COMMANDS = new Set([
+  "goal",
+  "compact",
+  "schedule",
+  "browser",
+  "plan",
+  "grill-me",
+  "teamwork",
+  "learn",
+  "boost",
+]);
+
 export interface AgentCommandSources {
   /** `/` list from the session's running process, when there is one. */
   liveCommands?: () => Promise<SlashCommand[] | null>;
+  /** ISO timestamp when `liveCommands` were captured (e.g. process `startedAt`). */
+  liveCommandsUpdatedAt?: string;
   /** Raw `skills/list` result from the session's Codex process. */
   liveCodexSkills?: () => Promise<unknown>;
 }
 
 export interface AgentCommandServiceOptions {
   codexSkills?: Pick<CodexSkillsLister, "list">;
-  scan?: (provider: SkillScanProvider, cwd: string) => Promise<AgentSkill[]>;
+  scan?: (provider: SkillScanProvider, cwd: string) => Promise<ScannedSkill[]>;
   readPiCache?: (cwd: string) => Promise<SlashCommand[] | null>;
   readAcpCache?: (
     provider: string,
     cwd: string,
   ) => Promise<SlashCommand[] | null>;
+  readAcpCacheEntry?: (
+    provider: string,
+    cwd: string,
+  ) => Promise<CachedAgentCommands | null>;
   scanTtlMs?: number;
 }
 
 function none(provider: string): AgentCommandListing {
   return { provider, origin: "none", commands: [], skills: [] };
+}
+
+function toAgentSkill({ name, description, path }: ScannedSkill): AgentSkill {
+  return { name, description, ...(path ? { path } : {}) };
 }
 
 /**
@@ -54,13 +84,13 @@ export class AgentCommandService {
   private readonly readPiCache: NonNullable<
     AgentCommandServiceOptions["readPiCache"]
   >;
-  private readonly readAcpCache: NonNullable<
-    AgentCommandServiceOptions["readAcpCache"]
+  private readonly readAcpCacheEntry: NonNullable<
+    AgentCommandServiceOptions["readAcpCacheEntry"]
   >;
   private readonly scanTtlMs: number;
   private readonly scans = new Map<
     string,
-    { at: number; skills: Promise<AgentSkill[]> }
+    { at: number; skills: Promise<ScannedSkill[]> }
   >();
 
   constructor(options: AgentCommandServiceOptions = {}) {
@@ -68,9 +98,14 @@ export class AgentCommandService {
     this.scanImpl = options.scan ?? scanSkills;
     this.readPiCache =
       options.readPiCache ?? ((cwd) => readPiCommandCache(cwd));
-    this.readAcpCache =
-      options.readAcpCache ??
-      ((provider, cwd) => readAgentCommandCache(provider, cwd));
+    this.readAcpCacheEntry =
+      options.readAcpCacheEntry ??
+      (options.readAcpCache
+        ? async (provider, cwd) => {
+            const commands = await options.readAcpCache?.(provider, cwd);
+            return commands ? { updatedAt: "", commands } : null;
+          }
+        : (provider, cwd) => readAgentCommandCacheEntry(provider, cwd));
     this.scanTtlMs = options.scanTtlMs ?? 30_000;
   }
 
@@ -83,14 +118,15 @@ export class AgentCommandService {
       case "codex":
         return this.listCodex(cwd, sources);
       case "pi":
-        return this.listSlashProvider(provider, cwd, sources, () =>
-          this.readPiCache(cwd),
-        );
+        return this.listSlashProvider(provider, cwd, sources, async () => {
+          const commands = await this.readPiCache(cwd);
+          return commands ? { commands } : null;
+        });
       case "mcode":
       case "cursor":
       case "agy":
         return this.listSlashProvider(provider, cwd, sources, () =>
-          this.readAcpCache(provider, cwd),
+          this.readAcpCacheEntry(provider, cwd),
         );
       default:
         return none(provider);
@@ -139,7 +175,7 @@ export class AgentCommandService {
       provider: "codex",
       origin: scanned.length > 0 ? "scan" : "none",
       commands: [],
-      skills: scanned,
+      skills: scanned.map(toAgentSkill),
     };
   }
 
@@ -147,21 +183,29 @@ export class AgentCommandService {
     provider: "pi" | "mcode" | "cursor" | "agy",
     cwd: string,
     sources: AgentCommandSources,
-    readCache: () => Promise<SlashCommand[] | null>,
+    readCache: () => Promise<{
+      updatedAt?: string;
+      commands: SlashCommand[];
+    } | null>,
   ): Promise<AgentCommandListing> {
     const live = sources.liveCommands
       ? await sources.liveCommands().catch(() => null)
       : null;
     const cached = live ? null : await readCache().catch(() => null);
-    const reported = live ?? cached;
+    const reported = live ?? cached?.commands ?? null;
     if (reported) {
+      const updatedAt = live
+        ? sources.liveCommandsUpdatedAt
+        : cached?.updatedAt;
       return {
         provider,
         origin: live ? "live" : "cache",
-        commands:
-          provider === "cursor"
-            ? await this.markCursorSkills(reported, cwd)
-            : reported,
+        commands: await this.reconcileReportedSkills(
+          provider,
+          reported,
+          cwd,
+          updatedAt,
+        ),
         skills: [],
       };
     }
@@ -179,16 +223,59 @@ export class AgentCommandService {
     };
   }
 
-  /** Cursor's ACP list does not say which entries are skills. */
-  private async markCursorSkills(
+  /**
+   * Cursor and Antigravity do not mark which ACP `/` entries are skills, and
+   * ACP / Pi command snapshots do not refresh when a `SKILL.md` is created
+   * mid-session or while idle. Tag matching entries as `skill` and append any
+   * scanned skills modified after `reportedUpdatedAt`.
+   */
+  private async reconcileReportedSkills(
+    provider: "pi" | "mcode" | "cursor" | "agy",
     commands: SlashCommand[],
     cwd: string,
+    reportedUpdatedAt?: string,
   ): Promise<SlashCommand[]> {
-    const skills = new Set((await this.scan("cursor", cwd)).map((s) => s.name));
-    return commands.map((command) =>
-      !command.source && skills.has(command.name)
-        ? { ...command, source: "skill" as const }
-        : command,
+    const needsSkillTag = provider === "cursor" || provider === "agy";
+    const cutoffMs = reportedUpdatedAt
+      ? Date.parse(reportedUpdatedAt)
+      : Number.NaN;
+    if (!needsSkillTag && !Number.isFinite(cutoffMs)) {
+      return commands;
+    }
+
+    const prefix = SKILL_COMMAND_PREFIX[provider] ?? "";
+    const scanned = await this.scan(provider, cwd);
+    const skillCommandNames = new Set(
+      scanned.map((skill) => `${prefix}${skill.name}`),
     );
+    const tagged = needsSkillTag
+      ? commands.map((command) =>
+          !command.source &&
+          skillCommandNames.has(command.name) &&
+          !(provider === "agy" && AGY_BUILTIN_SLASH_COMMANDS.has(command.name))
+            ? { ...command, source: "skill" as const }
+            : command,
+        )
+      : commands;
+
+    if (!Number.isFinite(cutoffMs)) {
+      return tagged;
+    }
+
+    const existing = new Set(tagged.map((command) => command.name));
+    const added: SlashCommand[] = [];
+    for (const skill of scanned) {
+      const name = `${prefix}${skill.name}`;
+      if (existing.has(name)) continue;
+      if (typeof skill.mtimeMs === "number" && skill.mtimeMs > cutoffMs) {
+        existing.add(name);
+        added.push({
+          name,
+          description: skill.description,
+          source: "skill",
+        });
+      }
+    }
+    return added.length > 0 ? [...tagged, ...added] : tagged;
   }
 }

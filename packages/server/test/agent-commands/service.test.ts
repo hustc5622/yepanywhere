@@ -76,17 +76,78 @@ describe("agent command service", () => {
     });
   });
 
-  it("marks Cursor commands that are skills", async () => {
-    const result = await service({
+  it("marks Cursor and Antigravity commands that are skills", async () => {
+    const cursor = await service({
       readAcpCache: async () => [
         { name: "git-commit-push", description: "" },
         { name: "plan-review", description: "" },
       ],
     }).list("cursor", "/repo");
-    expect(result.commands).toEqual([
+    expect(cursor.commands).toEqual([
       { name: "git-commit-push", description: "", source: "skill" },
       { name: "plan-review", description: "" },
     ]);
+
+    const agy = await service({
+      scan: async () => [
+        { name: "git-commit-push", description: "Commit", path: "/s" },
+        { name: "plan", description: "Colliding skill name", path: "/p" },
+      ],
+      readAcpCache: async () => [
+        { name: "plan", description: "Plan carefully" },
+        { name: "git-commit-push", description: "Commit" },
+      ],
+    }).list("agy", "/repo");
+    expect(agy.commands).toEqual([
+      { name: "plan", description: "Plan carefully" },
+      { name: "git-commit-push", description: "Commit", source: "skill" },
+    ]);
+  });
+
+  it("merges skills created on disk after the cached or live ACP snapshot", async () => {
+    const t0 = Date.parse("2026-12-03T03:41:44.000Z");
+    const svc = service({
+      scan: async () => [
+        {
+          name: "disabled-old",
+          description: "Existed before snapshot",
+          path: "/old",
+          mtimeMs: t0 - 60_000,
+        },
+        {
+          name: "interview-prep-curator",
+          description: "Curate handbooks",
+          path: "/new",
+          mtimeMs: t0 + 60_000,
+        },
+      ],
+      readAcpCacheEntry: async () => ({
+        updatedAt: new Date(t0).toISOString(),
+        commands: [{ name: "goal", description: "Run goal" }],
+      }),
+    });
+
+    const fromCache = await svc.list("agy", "/repo");
+    expect(fromCache).toEqual({
+      provider: "agy",
+      origin: "cache",
+      commands: [
+        { name: "goal", description: "Run goal" },
+        {
+          name: "interview-prep-curator",
+          description: "Curate handbooks",
+          source: "skill",
+        },
+      ],
+      skills: [],
+    });
+
+    const fromLive = await svc.list("agy", "/repo", {
+      liveCommands: async () => [{ name: "goal", description: "Run goal" }],
+      liveCommandsUpdatedAt: new Date(t0).toISOString(),
+    });
+    expect(fromLive.origin).toBe("live");
+    expect(fromLive.commands).toEqual(fromCache.commands);
   });
 
   it("lists nothing for providers without a skills source", async () => {

@@ -13,13 +13,20 @@ import { PI_AGENT_DIR } from "../sessions/pi-files.js";
  * - Pi: `references/pi/packages/coding-agent/src/core/package-manager.ts`
  * - MiniMax Code: `references/minimax/app/mavis/local-runtime-v2/src/service/skill/registry/roots.ts`
  * - Cursor: `skill-path-utils.ts` in the installed `cursor-agent` bundle
- * - Antigravity: references/antigravity/docs/md_cli_*.md (`.agents/skills`,
- *   `~/.gemini/skills`, `~/.gemini/antigravity-cli/skills`)
+ * - Antigravity: `.agents/skills` (plus `.agent`/`_agents`/`_agent`),
+ *   `~/.gemini/config/skills`, `~/.gemini/antigravity-cli/skills`,
+ *   `~/.gemini/skills`, `~/.agents/skills`, and built-in skills without
+ *   `disable-slash-command: true`
  *
  * The provider's live list stays authoritative: it also applies enablement
  * config and plugin/package skills, which this scan does not.
  */
 export type SkillScanProvider = "codex" | "pi" | "mcode" | "cursor" | "agy";
+
+export interface ScannedSkill extends AgentSkill {
+  /** `SKILL.md` mtime in epoch ms, used to spot skills added after a cached report. */
+  mtimeMs?: number;
+}
 
 interface SkillRoot {
   path: string;
@@ -117,11 +124,15 @@ export async function skillRootsFor(
     }
     case "agy":
       return [
-        ...nearestFirst.map((dir) => ({
-          path: join(dir, ".agents", "skills"),
-        })),
+        ...nearestFirst.flatMap((dir) =>
+          [".agents", ".agent", "_agents", "_agent"].map((base) => ({
+            path: join(dir, base, "skills"),
+          })),
+        ),
+        user(".gemini", "config", "skills"),
         user(".gemini", "antigravity-cli", "skills"),
         user(".gemini", "skills"),
+        user(".agents", "skills"),
         user(".gemini", "antigravity-cli", "builtin", "skills"),
       ];
     case "cursor":
@@ -152,17 +163,29 @@ function unquote(value: string): string {
   return trimmed;
 }
 
-/** `name` and `description` from YAML frontmatter, incl. `>`/`|` blocks. */
+/** `name`, `description`, and `disable-slash-command` from YAML frontmatter. */
 export function parseSkillFrontmatter(text: string): {
   name?: string;
   description?: string;
+  disableSlashCommand?: boolean;
 } {
   const match = /^---\r?\n([\s\S]*?)\r?\n---/u.exec(text);
   if (!match?.[1]) return {};
   const lines = match[1].split(/\r?\n/u);
-  const result: { name?: string; description?: string } = {};
+  const result: {
+    name?: string;
+    description?: string;
+    disableSlashCommand?: boolean;
+  } = {};
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
+    const disableSlash = /^disable-slash-command:\s*(.*)$/u.exec(line);
+    if (disableSlash) {
+      if (unquote(disableSlash[1] ?? "").toLowerCase() === "true") {
+        result.disableSlashCommand = true;
+      }
+      continue;
+    }
     const field = /^(name|description):\s*(.*)$/u.exec(line);
     if (!field) continue;
     const key = field[1] as "name" | "description";
@@ -181,7 +204,15 @@ export function parseSkillFrontmatter(text: string): {
   return result;
 }
 
-async function readSkill(dir: string): Promise<AgentSkill | null> {
+type ReadSkillResult =
+  | { kind: "skill"; skill: ScannedSkill }
+  | { kind: "disabled" }
+  | null;
+
+async function readSkill(
+  dir: string,
+  provider: SkillScanProvider,
+): Promise<ReadSkillResult> {
   const path = join(dir, "SKILL.md");
   try {
     const info = await stat(path);
@@ -189,9 +220,20 @@ async function readSkill(dir: string): Promise<AgentSkill | null> {
     if (info.size > MAX_SKILL_FILE_BYTES * 16) return null;
     const text = (await readFile(path, "utf8")).slice(0, MAX_SKILL_FILE_BYTES);
     const meta = parseSkillFrontmatter(text);
+    if (provider === "agy" && meta.disableSlashCommand) {
+      return { kind: "disabled" };
+    }
     const name = (meta.name ?? dir.split(/[\\/]/u).pop() ?? "").trim();
     if (!name) return null;
-    return { name, description: meta.description ?? "", path };
+    return {
+      kind: "skill",
+      skill: {
+        name,
+        description: meta.description ?? "",
+        path,
+        mtimeMs: info.mtimeMs,
+      },
+    };
   } catch {
     return null;
   }
@@ -199,7 +241,8 @@ async function readSkill(dir: string): Promise<AgentSkill | null> {
 
 async function scanRoot(
   root: SkillRoot,
-  out: AgentSkill[],
+  provider: SkillScanProvider,
+  out: ScannedSkill[],
   depth = 0,
   dir = root.path,
 ): Promise<void> {
@@ -215,11 +258,14 @@ async function scanRoot(
     if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
     const child = join(dir, entry.name);
-    const skill = await readSkill(child);
-    if (skill) {
-      out.push(skill);
-    } else if (depth + 1 < (root.maxDepth ?? DEFAULT_MAX_DEPTH)) {
-      await scanRoot(root, out, depth + 1, child);
+    const result = await readSkill(child, provider);
+    if (result?.kind === "skill") {
+      out.push(result.skill);
+    } else if (
+      result === null &&
+      depth + 1 < (root.maxDepth ?? DEFAULT_MAX_DEPTH)
+    ) {
+      await scanRoot(root, provider, out, depth + 1, child);
     }
   }
 }
@@ -229,16 +275,16 @@ export async function scanSkills(
   provider: SkillScanProvider,
   cwd: string,
   env?: SkillScanEnv,
-): Promise<AgentSkill[]> {
+): Promise<ScannedSkill[]> {
   const roots = await skillRootsFor(provider, cwd, env);
   const seenRoots = new Set<string>();
-  const byName = new Map<string, AgentSkill>();
+  const byName = new Map<string, ScannedSkill>();
   for (const root of roots) {
     const key = resolve(root.path);
     if (seenRoots.has(key)) continue;
     seenRoots.add(key);
-    const found: AgentSkill[] = [];
-    await scanRoot(root, found);
+    const found: ScannedSkill[] = [];
+    await scanRoot(root, provider, found);
     for (const skill of found) {
       if (!byName.has(skill.name)) byName.set(skill.name, skill);
     }

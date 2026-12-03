@@ -86,12 +86,60 @@ describe("skill scanner", () => {
     expect(cursor).not.toContain("pi-own");
   });
 
+  it("scans Antigravity workspace/global/builtin roots and skips disable-slash-command", async () => {
+    await skill(
+      join(cwd, "_agents", "skills", "track-curator"),
+      "track-curator",
+      "Curate",
+    );
+    await skill(
+      join(home, ".gemini", "config", "skills", "global-cfg"),
+      "global-cfg",
+      "Config",
+    );
+    await skill(
+      join(home, ".gemini", "antigravity-cli", "builtin", "skills", "swarm"),
+      "swarm",
+      "Swarm",
+    );
+    await mkdir(
+      join(home, ".gemini", "antigravity-cli", "builtin", "skills", "monitor"),
+      { recursive: true },
+    );
+    await writeFile(
+      join(
+        home,
+        ".gemini",
+        "antigravity-cli",
+        "builtin",
+        "skills",
+        "monitor",
+        "SKILL.md",
+      ),
+      "---\nname: swarm_monitor\ndescription: Internal\ndisable-slash-command: true\n---\n",
+    );
+
+    const agy = await scanSkills("agy", cwd, env());
+    expect(agy.map((s) => s.name)).toEqual([
+      "track-curator",
+      "shared",
+      "global-cfg",
+      "swarm",
+    ]);
+    expect(agy.find((s) => s.name === "shared")?.description).toBe("Repo");
+    expect(typeof agy[0]?.mtimeMs).toBe("number");
+  });
+
   it("parses quoted and folded frontmatter", () => {
     expect(
       parseSkillFrontmatter(
-        '---\nname: "deep"\ndescription: >\n  Line one\n  line two\nother: x\n---\n',
+        '---\nname: "deep"\ndescription: >\n  Line one\n  line two\ndisable-slash-command: true\nother: x\n---\n',
       ),
-    ).toEqual({ name: "deep", description: "Line one line two" });
+    ).toEqual({
+      name: "deep",
+      description: "Line one line two",
+      disableSlashCommand: true,
+    });
     expect(parseSkillFrontmatter("no frontmatter")).toEqual({});
   });
 });

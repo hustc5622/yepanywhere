@@ -6,20 +6,23 @@ import { getLogger } from "../logging/logger.js";
 import { atomicWriteJson } from "../utils/atomic-json-file.js";
 
 /**
- * Last `/` list an ACP provider (MiniMax Code, Cursor) reported per working
- * directory, so a new or idle session can offer the same commands before a
- * process runs. Pi keeps its own `pi-commands.json` (same idea, older file).
- * The file lives in the data dir so the web/API shell can read what an
+ * Last `/` list an ACP provider (MiniMax Code, Cursor, Antigravity) reported
+ * per working directory, so a new or idle session can offer the same commands
+ * before a process runs. Pi keeps its own `pi-commands.json` (same idea, older
+ * file). The file lives in the data dir so the web/API shell can read what an
  * external agent runtime wrote.
  */
 const CACHE_VERSION = 1;
 const MAX_ENTRIES = 128;
 
-interface CacheEntry {
-  provider: string;
-  cwd: string;
+export interface CachedAgentCommands {
   updatedAt: string;
   commands: SlashCommand[];
+}
+
+interface CacheEntry extends CachedAgentCommands {
+  provider: string;
+  cwd: string;
 }
 
 interface CacheFile {
@@ -53,13 +56,27 @@ async function readCacheFile(path: string): Promise<CacheFile> {
   return { version: CACHE_VERSION, entries: {} };
 }
 
+export async function readAgentCommandCacheEntry(
+  provider: string,
+  cwd: string,
+  path = agentCommandCachePath(),
+): Promise<CachedAgentCommands | null> {
+  const entry = (await readCacheFile(path)).entries[cacheKey(provider, cwd)];
+  if (!Array.isArray(entry?.commands)) return null;
+  return {
+    updatedAt: typeof entry.updatedAt === "string" ? entry.updatedAt : "",
+    commands: entry.commands,
+  };
+}
+
 export async function readAgentCommandCache(
   provider: string,
   cwd: string,
   path = agentCommandCachePath(),
 ): Promise<SlashCommand[] | null> {
-  const entry = (await readCacheFile(path)).entries[cacheKey(provider, cwd)];
-  return Array.isArray(entry?.commands) ? entry.commands : null;
+  return (
+    (await readAgentCommandCacheEntry(provider, cwd, path))?.commands ?? null
+  );
 }
 
 let writeChain: Promise<void> = Promise.resolve();
@@ -75,8 +92,16 @@ export function writeAgentCommandCache(
     try {
       const file = await readCacheFile(path);
       const key = cacheKey(provider, cwd);
-      const previous = file.entries[key]?.commands;
-      if (previous && JSON.stringify(previous) === JSON.stringify(commands)) {
+      const existing = file.entries[key];
+      const existingMs = existing?.updatedAt
+        ? Date.parse(existing.updatedAt)
+        : Number.NaN;
+      if (
+        existing?.commands &&
+        JSON.stringify(existing.commands) === JSON.stringify(commands) &&
+        Number.isFinite(existingMs) &&
+        Date.now() - existingMs < 5_000
+      ) {
         return;
       }
       file.entries[key] = {
