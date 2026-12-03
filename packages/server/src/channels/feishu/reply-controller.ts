@@ -115,6 +115,14 @@ const FEISHU_CODEX_ERROR_COPY = {
     publicMessage: "Codex 当前繁忙，暂时无法处理请求。",
     nextAction: "请稍后重试。",
   },
+  CODEX_NETWORK_ERROR: {
+    category: "network",
+    retryable: true,
+    publicMessage:
+      "Codex 无法连接 OpenAI/ChatGPT 后端，可能是网络或代理配置异常。",
+    nextAction:
+      "请检查网络与代理设置（如 macOS 系统代理或 Codex 代理配置）后重试。",
+  },
   CODEX_AUTH_REQUIRED: {
     category: "auth",
     retryable: false,

@@ -41,6 +41,35 @@ const CASES: ErrorCase[] = [
     retryable: true,
   },
   {
+    name: "workspace routing discovery failure",
+    input: {
+      codex_error_info: "other",
+      message: "workspace routing discovery failed",
+    },
+    code: "CODEX_NETWORK_ERROR",
+    category: "network",
+    retryable: true,
+  },
+  {
+    name: "workspace routing discovery unauthorized stays auth",
+    input: {
+      codex_error_info: "other",
+      message: "workspace routing discovery unauthorized (401)",
+    },
+    code: "CODEX_AUTH_REQUIRED",
+    category: "auth",
+    retryable: false,
+  },
+  {
+    name: "Codex model routing proxy failure",
+    input: new Error(
+      "Codex model routing failed during model relay start (Error: connect ECONNREFUSED)",
+    ),
+    code: "CODEX_NETWORK_ERROR",
+    category: "network",
+    retryable: true,
+  },
+  {
     name: "native unauthorized info",
     input: {
       error: {

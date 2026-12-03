@@ -1,6 +1,7 @@
 export type CodexErrorCategory =
   | "no_rollout"
   | "overloaded"
+  | "network"
   | "auth"
   | "quota"
   | "permission"
@@ -19,6 +20,7 @@ export type CodexQuotaKind =
 export type CanonicalCodexErrorCode =
   | "CODEX_NO_ROLLOUT"
   | "CODEX_OVERLOADED"
+  | "CODEX_NETWORK_ERROR"
   | "CODEX_AUTH_REQUIRED"
   | "CODEX_QUOTA_EXCEEDED"
   | "CODEX_PERMISSION_DENIED"
@@ -75,6 +77,14 @@ const ERROR_DESCRIPTORS: Record<CodexErrorCategory, ErrorDescriptor> = {
     retryable: true,
     publicMessage: "Codex is busy and cannot process the request right now.",
     nextAction: "Try again shortly.",
+  },
+  network: {
+    code: "CODEX_NETWORK_ERROR",
+    retryable: true,
+    publicMessage:
+      "Codex could not reach the OpenAI/ChatGPT backend due to a network or proxy error.",
+    nextAction:
+      "Check network connectivity and proxy settings (such as macOS system proxy or Codex proxy env), then retry.",
   },
   auth: {
     code: "CODEX_AUTH_REQUIRED",
@@ -302,6 +312,13 @@ function classifySignals(signals: ErrorSignals): CodexErrorCategory {
     )
   ) {
     return "overloaded";
+  }
+  if (
+    /\bworkspace routing discovery (?:failed|timed out)\b|\bCodex model routing failed\b|\bFailed to configure outbound proxy\b|\bfailed to refresh available models:\s*(?:Connection failed|request timed out)\b/i.test(
+      text,
+    )
+  ) {
+    return "network";
   }
   return "unknown";
 }
