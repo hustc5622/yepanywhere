@@ -73,9 +73,14 @@ export function buildAgentMappingLoadPlan(
   provider: Session["provider"] | undefined,
   sessionId: string,
 ): AgentMappingLoadPlan | null {
-  const tasks = findAgentTasks(messages).filter(
-    (task) => task.resultCount === 0,
-  );
+  const allTasks = findAgentTasks(messages);
+  // Antigravity's `invoke_subagent` (mapped to `Task`) returns a launch receipt
+  // immediately (`resultCount > 0`) while the child conversation runs
+  // asynchronously without a Claude-style `toolUseResult.agentId` envelope.
+  const tasks =
+    provider === "agy"
+      ? allTasks
+      : allTasks.filter((task) => task.resultCount === 0);
   if (tasks.length === 0) return null;
 
   return {

@@ -70,7 +70,7 @@ function getImagePlaceholderReadPath(
   if (/^Read image file \[image\/[^\]]+\]/.test(text)) return filePath;
   if (
     getMediaPreviewKind(filePath) === "image" &&
-    /(^|\n)\[Image\]$/.test(text)
+    (text.length === 0 || /(^|\n)\[Image\]$/.test(text))
   ) {
     return filePath;
   }
@@ -95,7 +95,7 @@ function normalizeReadResult(
   result: ReadResultWithAugment | string | undefined,
   input?: Partial<ReadInput>,
 ): ReadResultWithAugment | undefined {
-  if (!result) {
+  if (result === undefined || result === null) {
     return undefined;
   }
 
@@ -108,18 +108,34 @@ function normalizeReadResult(
     return undefined;
   }
 
+  if (result.trim().length === 0 && /\.pdf$/i.test(filePath)) {
+    return {
+      type: "pdf",
+      file: {
+        base64: "",
+        type: "application/pdf",
+      },
+    };
+  }
+
   const rawContent =
     getXmlTag(result, "content") ?? getXmlTag(result, "entries");
   const type = getXmlTag(result, "type");
-  const text =
-    type === "directory"
-      ? (rawContent ?? result).trim()
-      : stripNumberedReadLines(rawContent ?? result);
-  const startLine = parseReadStartLine(rawContent ?? "");
-  const numLines = text ? text.split("\n").length : 0;
+  const bodySource = rawContent ?? result;
+  const offset = parseReadOffset(input);
+  const directory = type === "directory" ? bodySource.trim() : undefined;
+  const lines =
+    directory !== undefined
+      ? { content: directory ? directory.split("\n") : [], startLine: offset }
+      : parseReadLines(bodySource, offset);
+  const text = lines.content.join("\n");
+  const startLine = lines.startLine ?? offset;
+  const numLines = lines.content.length;
   const totalLines =
     parseReadTotalLines(result) ??
-    Math.max(startLine + Math.max(numLines - 1, 0), numLines);
+    (numLines === 0
+      ? 0
+      : Math.max(startLine + Math.max(numLines - 1, 0), numLines));
 
   return {
     type: "text",
@@ -138,26 +154,61 @@ function getXmlTag(text: string, tag: string): string | undefined {
   return match?.[1]?.trim();
 }
 
-function stripNumberedReadLines(text: string): string {
-  return text
-    .split("\n")
-    .filter(
-      (line) =>
-        !line.startsWith("(End of file") && !line.startsWith("(Showing lines"),
-    )
-    .map((line) => line.replace(/^\d+:\s?/, ""))
-    .join("\n")
-    .trimEnd();
+function isReadHeaderOrFooterLine(line: string): boolean {
+  return (
+    line.startsWith("(End of file") ||
+    line.startsWith("(Showing lines") ||
+    /^Showing lines \d+-\d+ of \d+\b/.test(line) ||
+    /^Partial read \(lines \d+-\d+ of \d+\)\./.test(line)
+  );
 }
 
-function parseReadStartLine(text: string): number {
-  const firstNumberedLine = text.match(/^(\d+):/m);
-  return firstNumberedLine?.[1] ? Number.parseInt(firstNumberedLine[1], 10) : 1;
+function parseReadLines(
+  text: string,
+  offset: number,
+): {
+  content: string[];
+  startLine?: number;
+} {
+  if (!text) return { content: [] };
+  const rawLines = text.replace(/\r?\n$/, "").split(/\r?\n/);
+  const lines = rawLines.filter((line) => !isReadHeaderOrFooterLine(line));
+  const first = lines[0]?.match(/^(\d+):(?:[ \t]|$)/);
+  const startLine = first ? Number(first[1]) : undefined;
+  if (
+    startLine === undefined ||
+    (lines.length === 1 && rawLines.length === 1 && startLine !== offset) ||
+    !lines.every(
+      (line, index) =>
+        line.match(/^(\d+):(?:[ \t]|$)/)?.[1] === String(startLine + index),
+    )
+  ) {
+    return { content: lines };
+  }
+  return {
+    content: lines.map((line) => line.replace(/^\d+:[ \t]?/, "")),
+    startLine,
+  };
+}
+
+function parseReadOffset(input?: Partial<ReadInput>): number {
+  if (
+    typeof input?.offset === "number" &&
+    Number.isFinite(input.offset) &&
+    input.offset >= 1
+  ) {
+    return Math.floor(input.offset);
+  }
+  return 1;
 }
 
 function parseReadTotalLines(text: string): number | undefined {
   const totalMatch =
-    text.match(/total\s+(\d+)\s+lines/i) ?? text.match(/of\s+(\d+)\s+lines/i);
+    text.match(/total\s+(\d+)\s+lines/i) ??
+    text.match(/of\s+(\d+)\s+lines/i) ??
+    text.match(
+      /^(?:Showing lines|\(Showing lines|Partial read \(lines) \d+-\d+ of (\d+)\b/m,
+    );
   return totalMatch?.[1] ? Number.parseInt(totalMatch[1], 10) : undefined;
 }
 
@@ -170,6 +221,9 @@ function getFileName(filePath: string | undefined): string {
 }
 
 function getLineCountLabel(file: TextFile): string {
+  if (file.numLines === 0 && file.totalLines === 0) {
+    return "0 lines";
+  }
   if (file.numLines < file.totalLines || file.startLine > 1) {
     return `${file.numLines} of ${file.totalLines} lines`;
   }
@@ -197,7 +251,9 @@ function ReadToolUse({ input }: { input: Partial<ReadInput> }) {
 /** Side-panel reference for a Read; partial reads target their line range. */
 function useReadFileRef(file: TextFile): FileRef {
   const metadata = useOptionalSessionMetadata();
-  const partial = file.startLine > 1 || file.numLines < file.totalLines;
+  const partial =
+    file.numLines > 0 &&
+    (file.startLine > 1 || file.numLines < file.totalLines);
   return fileRefFromPath(
     file.filePath,
     metadata,
@@ -206,14 +262,22 @@ function useReadFileRef(file: TextFile): FileRef {
           lineNumber: file.startLine,
           lineEnd: file.startLine + Math.max(file.numLines - 1, 0),
         }
-      : {},
+      : file.startLine > 1
+        ? { lineNumber: file.startLine }
+        : {},
   );
 }
 
 function textSnapshot(
   file: TextFile,
   result: ReadResultWithAugment | undefined,
-): FileSnapshot {
+  rawResult?: ReadResultWithAugment | string,
+): FileSnapshot | undefined {
+  // Live payloadless reads (e.g. agy ACP before transcript flush) carry ""
+  // rather than the file body; let FileOpenButton fetch the real file instead.
+  if (typeof rawResult === "string" && rawResult.length === 0) {
+    return undefined;
+  }
   return {
     kind: "text",
     content: file.content ?? "",
@@ -258,14 +322,18 @@ function ImagePathRead({
 function TextFileResult({
   file,
   result,
+  rawResult,
   isPtyHandoff = false,
 }: {
   file: TextFile;
   result?: ReadResultWithAugment;
+  rawResult?: ReadResultWithAugment | string;
   isPtyHandoff?: boolean;
 }) {
   const fileName = getFileName(file.filePath);
-  const showRange = file.startLine > 1 || file.numLines < file.totalLines;
+  const showRange =
+    file.numLines > 0 &&
+    (file.startLine > 1 || file.numLines < file.totalLines);
   const fileRef = useReadFileRef(file);
 
   if (isPtyHandoff) {
@@ -281,7 +349,7 @@ function TextFileResult({
     <div className="read-text-result">
       <FileOpenButton
         fileRef={fileRef}
-        snapshot={textSnapshot(file, result)}
+        snapshot={textSnapshot(file, result, rawResult)}
         className="file-link-button"
       >
         {fileName}
@@ -480,6 +548,7 @@ function ReadToolResult({
       <TextFileResult
         file={normalizedResult.file as TextFile}
         result={normalizedResult}
+        rawResult={result}
         isPtyHandoff={isPtyHandoffTextRead(normalizedResult)}
       />
     </>
@@ -598,6 +667,7 @@ function ReadInteractiveSummary({
       file={file}
       fileName={fileName}
       result={normalizedResult}
+      rawResult={result}
       isPtyHandoff={isPtyHandoffTextRead(normalizedResult)}
       showValidationWarning={!!showValidationWarning}
       validationErrors={validationErrors}
@@ -609,6 +679,7 @@ function TextReadInteractiveSummary({
   file,
   fileName,
   result,
+  rawResult,
   isPtyHandoff,
   showValidationWarning,
   validationErrors,
@@ -616,6 +687,7 @@ function TextReadInteractiveSummary({
   file: TextFile;
   fileName: string;
   result: ReadResultWithAugment;
+  rawResult?: ReadResultWithAugment | string;
   isPtyHandoff: boolean;
   showValidationWarning: boolean;
   validationErrors: ZodError | null;
@@ -634,7 +706,7 @@ function TextReadInteractiveSummary({
   return (
     <FileOpenButton
       fileRef={fileRef}
-      snapshot={textSnapshot(file, result)}
+      snapshot={textSnapshot(file, result, rawResult)}
       className="file-link-inline"
       stopPropagation
     >

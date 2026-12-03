@@ -18,6 +18,8 @@ export type RenderItem =
   | SystemItem
   | DisplayToolGroupItem
   | DisplayProcessItem
+  | DisplayArtifactItem
+  | DisplaySwarmItem
   | CodexNativeItem;
 
 /** Base fields shared by all render items */
@@ -137,6 +139,30 @@ export interface DisplayProcessItem extends RenderItemBase {
   projectId: string;
   sessionId: string;
   revision: string;
+  branchId?: string;
+}
+
+/**
+ * User-facing document artifact card kept outside the folded working steps.
+ */
+export interface DisplayArtifactItem extends RenderItemBase {
+  type: "display_artifact";
+  id: string;
+  artifact: Extract<SessionDisplaySegment, { type: "artifact" }>;
+  projectId: string;
+  sessionId: string;
+  branchId?: string;
+}
+
+/**
+ * Antigravity native Swarm board summary card kept outside folded working steps.
+ */
+export interface DisplaySwarmItem extends RenderItemBase {
+  type: "display_swarm";
+  id: string;
+  swarm: Extract<SessionDisplaySegment, { type: "swarm" }>;
+  projectId: string;
+  sessionId: string;
   branchId?: string;
 }
 

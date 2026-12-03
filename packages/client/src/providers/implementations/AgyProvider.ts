@@ -24,9 +24,8 @@ export class AgyProvider implements Provider {
     description:
       "Google Antigravity CLI via Agent Client Protocol. Lists conversations from the CLI and can continue them.",
     limitations: [
-      "Requires the Antigravity CLI (`agy`) signed in once on the Yep host",
-      "Editing, rewinding or forking earlier messages is not available over ACP",
-      "Assistant text appears per step instead of streaming token by token",
+      "Requires the Antigravity CLI (`agy`) installed on the Yep host (sign in from Yep or a terminal)",
+      "Archiving hides conversations in Yep without moving Antigravity's on-disk files",
     ],
     website: "https://antigravity.google/docs/cli/using",
     cliName: "agy",

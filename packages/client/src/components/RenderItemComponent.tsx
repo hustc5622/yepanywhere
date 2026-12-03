@@ -5,7 +5,9 @@ import { getMessageId } from "../lib/mergeMessages";
 import { canEditPersistedUserPrompt } from "../lib/sessionBranching";
 import type { EditUserPromptRequest } from "../lib/userPromptContent";
 import type { RenderItem } from "../types/renderItems";
+import { DisplayArtifactCard } from "./blocks/DisplayArtifactCard";
 import { DisplayProcessRow } from "./blocks/DisplayProcessRow";
+import { DisplaySwarmCard } from "./blocks/DisplaySwarmCard";
 import { DisplayToolGroupRow } from "./blocks/DisplayToolGroupRow";
 import { SessionSetupBlock } from "./blocks/SessionSetupBlock";
 import { TextBlock } from "./blocks/TextBlock";
@@ -229,6 +231,12 @@ export const RenderItemComponent = memo(function RenderItemComponent({
             )}
           />
         );
+
+      case "display_artifact":
+        return <DisplayArtifactCard item={item} />;
+
+      case "display_swarm":
+        return <DisplaySwarmCard item={item} />;
 
       case "user_prompt": {
         const src = item.sourceMessages[0];

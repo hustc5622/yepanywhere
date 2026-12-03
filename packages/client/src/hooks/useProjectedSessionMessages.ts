@@ -44,6 +44,22 @@ export function resetDisplaySnapshotCacheForTests(): void {
   snapshots.clear();
 }
 
+function mergeDisplayNodes(
+  older: SessionDisplayNode[],
+  newer: SessionDisplayNode[],
+): SessionDisplayNode[] {
+  const byId = new Map(older.map((node) => [node.id, node]));
+  for (const node of newer) {
+    const previous = byId.get(node.id);
+    // The session-wide Swarm card is anchored in the first loaded turn that
+    // contains it. Later pages update its contents without splitting that turn.
+    const keepTurn =
+      previous && node.type === "segment" && node.segment.type === "swarm";
+    byId.set(node.id, keepTurn ? { ...node, turnId: previous.turnId } : node);
+  }
+  return [...byId.values()];
+}
+
 function questionsIn(nodes: SessionDisplayNode[]): SessionQuestion[] {
   return nodes.flatMap((node) =>
     node.type === "question"
@@ -578,10 +594,7 @@ export function useProjectedSessionMessages(
         page.view.epoch !== snapshotRef.current?.view.epoch
       )
         return;
-      setOlderNodes((current) => {
-        const map = new Map([...page.nodes, ...current].map((n) => [n.id, n]));
-        return [...map.values()];
-      });
+      setOlderNodes((current) => mergeDisplayNodes(page.nodes, current));
       setOlderCursor(page.olderCursor ?? "");
     } catch {
       // Keep the readable page and rebase the live view; a retry uses its new
@@ -605,11 +618,7 @@ export function useProjectedSessionMessages(
       snapshot
         ? {
             ...snapshot,
-            nodes: [
-              ...new Map(
-                [...olderNodes, ...snapshot.nodes].map((n) => [n.id, n]),
-              ).values(),
-            ],
+            nodes: mergeDisplayNodes(olderNodes, snapshot.nodes),
             olderCursor: olderCursor ?? snapshot.olderCursor,
           }
         : null,

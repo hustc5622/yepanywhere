@@ -1,4 +1,5 @@
 import type {
+  AgySwarmSnapshotResponse,
   MarkdownAugment,
   SessionFileActivity,
   SessionFileActivityKind,
@@ -9,6 +10,7 @@ import type { ReactNode } from "react";
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useSubagentDetail } from "../contexts/SubagentDetailContext";
+import { useOptionalSwarmBoard } from "../contexts/SwarmBoardContext";
 import { useOptionalToastContext } from "../contexts/ToastContext";
 import { useDocumentVisibility } from "../hooks/useDocumentVisibility";
 import { useGitStatus } from "../hooks/useGitStatus";
@@ -236,14 +238,15 @@ export function SessionInspector({
       isVisible && activeTab === "checks" ? buildCheckItems(renderItems) : [],
     [isVisible, activeTab, renderItems],
   );
+  const swarmSnapshot = useOptionalSwarmBoard()?.snapshot;
   const subagents = useMemo(
     () =>
       isVisible
-        ? buildSubagentItems(renderItems).filter(
+        ? buildSubagentItems(renderItems, swarmSnapshot).filter(
             (agent) => agent.sessionId !== sessionId,
           )
         : [],
-    [isVisible, renderItems, sessionId],
+    [isVisible, renderItems, sessionId, swarmSnapshot],
   );
   const planProgress = useMemo(
     () => (isVisible ? buildPlanProgress(renderItems, t) : null),
@@ -1560,11 +1563,139 @@ function getInspectorNavigationMessageId(message: Message): string {
  *   (agentThreadId / receiverThreadIds), projected as `codex_native_item`
  *   render items by the canonical overlay.
  */
-function buildSubagentItems(items: RenderItem[]): SubagentItem[] {
+const AGY_INSPECTOR_AUX_ROLE_RE = /^(?:narrator|monitor)(?:-\d+)?$/i;
+const AGY_INSPECTOR_CONV_ID_RE =
+  /(?:conversationId|conversation_id)["']?\s*[:=]\s*["']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/iu;
+
+function extractAgyTaskConversationId(
+  resultContent: string,
+): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(resultContent);
+    if (isRecord(parsed)) {
+      const id = parsed.conversationId ?? parsed.conversation_id;
+      if (typeof id === "string" && id.trim()) return id.trim();
+    }
+  } catch {
+    // Fallback to explicit key match in plain text output
+  }
+  return AGY_INSPECTOR_CONV_ID_RE.exec(resultContent)?.[1];
+}
+
+function buildSubagentItems(
+  items: RenderItem[],
+  swarmSnapshot?: AgySwarmSnapshotResponse | null,
+): SubagentItem[] {
   const result: SubagentItem[] = [];
   const resultIndexBySessionId = new Map<string, number>();
+  const agySessionIdByMemberName = new Map<string, string>();
 
   for (const item of items) {
+    // Antigravity Swarm (`swarm add` / `swarm kill`) and async `Task` (`invoke_subagent`).
+    if (item.type === "tool_call") {
+      const inputRec = isRecord(item.toolInput) ? item.toolInput : null;
+      const resultContent =
+        typeof item.toolResult?.content === "string"
+          ? item.toolResult.content
+          : "";
+
+      if (item.toolName === "swarm" && inputRec) {
+        const action =
+          typeof inputRec.action === "string" ? inputRec.action : "";
+        if (action === "add" && resultContent) {
+          try {
+            const parsed: unknown = JSON.parse(resultContent);
+            if (!isRecord(parsed)) continue;
+            const entries = [parsed];
+            for (const field of ["members", "added", "workers"]) {
+              const batch = parsed[field];
+              if (Array.isArray(batch)) entries.push(...batch.filter(isRecord));
+            }
+            for (const member of entries) {
+              const convId =
+                typeof member.conversation_id === "string"
+                  ? member.conversation_id
+                  : typeof member.conversationId === "string"
+                    ? member.conversationId
+                    : undefined;
+              const memberName =
+                typeof member.name === "string"
+                  ? member.name
+                  : entries.length === 1 && typeof inputRec.name === "string"
+                    ? inputRec.name
+                    : undefined;
+              if (
+                convId &&
+                (!memberName || !AGY_INSPECTOR_AUX_ROLE_RE.test(memberName))
+              ) {
+                const modelLabel =
+                  typeof member.model_display_name === "string"
+                    ? member.model_display_name
+                    : typeof member.model === "string"
+                      ? member.model
+                      : undefined;
+                if (memberName)
+                  agySessionIdByMemberName.set(memberName, convId);
+                const next: SubagentItem = {
+                  sessionId: convId,
+                  description: memberName ? `@${memberName}` : convId,
+                  ...(modelLabel ? { agent: modelLabel } : {}),
+                  status: item.status === "error" ? "errored" : "started",
+                };
+                const existingIdx = resultIndexBySessionId.get(convId);
+                if (existingIdx === undefined) {
+                  resultIndexBySessionId.set(convId, result.length);
+                  result.push(next);
+                } else {
+                  result[existingIdx] = next;
+                }
+              }
+            }
+          } catch {
+            // ignore non-JSON tool output
+          }
+        } else if (action === "kill" && item.status === "complete") {
+          const killedName =
+            typeof inputRec.name === "string" ? inputRec.name : undefined;
+          const convId = killedName
+            ? agySessionIdByMemberName.get(killedName)
+            : undefined;
+          const existingIdx = convId
+            ? resultIndexBySessionId.get(convId)
+            : undefined;
+          if (existingIdx !== undefined && result[existingIdx]) {
+            result[existingIdx] = {
+              ...result[existingIdx],
+              status: "completed",
+            };
+          }
+        }
+        continue;
+      }
+
+      if (item.toolName === "Task" && resultContent) {
+        const convId = extractAgyTaskConversationId(resultContent);
+        if (convId && !resultIndexBySessionId.has(convId)) {
+          const desc =
+            inputRec && typeof inputRec.description === "string"
+              ? inputRec.description
+              : convId;
+          const subType =
+            inputRec && typeof inputRec.subagent_type === "string"
+              ? inputRec.subagent_type
+              : undefined;
+          resultIndexBySessionId.set(convId, result.length);
+          result.push({
+            sessionId: convId,
+            description: desc,
+            ...(subType ? { agent: subType } : {}),
+            status: item.status === "error" ? "errored" : "started",
+          });
+        }
+      }
+      continue;
+    }
+
     // Codex native sub-agent ThreadItems.
     if (item.type !== "codex_native_item") continue;
     const threadItem = item.threadItem;
@@ -1649,6 +1780,26 @@ function buildSubagentItems(items: RenderItem[]): SubagentItem[] {
     }
   }
 
+  for (const member of swarmSnapshot?.workers ?? []) {
+    const index = resultIndexBySessionId.get(member.conversationId);
+    const existing = index === undefined ? undefined : result[index];
+    const status =
+      member.state === "killed"
+        ? "completed"
+        : member.errorMessage
+          ? "errored"
+          : member.state === "working"
+            ? "running"
+            : "started";
+    const next: SubagentItem = {
+      sessionId: member.conversationId,
+      description: `@${member.name}`,
+      agent: member.modelDisplayName ?? member.model ?? existing?.agent,
+      status,
+    };
+    if (index === undefined) result.push(next);
+    else result[index] = next;
+  }
   return result;
 }
 

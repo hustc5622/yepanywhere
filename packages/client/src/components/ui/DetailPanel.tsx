@@ -7,6 +7,7 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
 } from "react";
 import { createPortal } from "react-dom";
@@ -28,7 +29,14 @@ const MAX_DETAIL_PANEL_RATIO = 0.72;
 
 // A file opened from a detail transcript belongs above that panel. React
 // context follows portals, so its parent stays known even when both use body.
-const ParentDetailPanelContext = createContext<(() => () => void) | null>(null);
+const ParentDetailPanelContext = createContext<{
+  registerNestedPanel: () => () => void;
+  handoffHistoryEntry: () => void;
+} | null>(null);
+
+export function useDetailPanelHistoryHandoff(): (() => void) | undefined {
+  return useContext(ParentDetailPanelContext)?.handoffHistoryEntry;
+}
 
 interface DetailPanelProps {
   title: ReactNode;
@@ -69,7 +77,9 @@ export function DetailPanel({
   ariaLabel,
 }: DetailPanelProps) {
   const { t } = useI18n();
-  const parentPanel = useContext(ParentDetailPanelContext);
+  const registerWithParent = useContext(
+    ParentDetailPanelContext,
+  )?.registerNestedPanel;
   const nestedPanelsRef = useRef(0);
   const registerNestedPanel = useCallback(() => {
     nestedPanelsRef.current += 1;
@@ -77,8 +87,19 @@ export function DetailPanel({
       nestedPanelsRef.current -= 1;
     };
   }, []);
-  useLayoutEffect(() => parentPanel?.(), [parentPanel]);
+  useLayoutEffect(() => registerWithParent?.(), [registerWithParent]);
   const panelId = useId();
+  const handoffHistoryEntry = useCallback(() => {
+    // A sibling replacing this panel takes ownership of the current entry.
+    // Calling history.back() in cleanup would also close that new panel.
+    if (window.history.state?.yepDetailPanelId === panelId) {
+      window.history.replaceState({ yepDetailPanelOpen: true }, "");
+    }
+  }, [panelId]);
+  const panelContext = useMemo(
+    () => ({ registerNestedPanel, handoffHistoryEntry }),
+    [registerNestedPanel, handoffHistoryEntry],
+  );
   const titleId = useId();
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const onCloseRef = useRef(onClose);
@@ -86,7 +107,7 @@ export function DetailPanel({
 
   const desktopViewport = useMediaQuery(DESKTOP_DETAIL_PANEL_QUERY);
   const layoutRoot =
-    !parentPanel && desktopViewport && typeof document !== "undefined"
+    !registerWithParent && desktopViewport && typeof document !== "undefined"
       ? document.querySelector<HTMLElement>(".session-page")
       : null;
   const isDocked = layoutRoot !== null;
@@ -166,10 +187,16 @@ export function DetailPanel({
   useEffect(() => {
     if (isDocked) return;
 
-    window.history.pushState(
-      { yepDetailPanelOpen: true, yepDetailPanelId: panelId },
-      "",
-    );
+    const marker = { yepDetailPanelOpen: true, yepDetailPanelId: panelId };
+    const previousMarker = window.history.state;
+    if (
+      previousMarker?.yepDetailPanelOpen &&
+      !previousMarker.yepDetailPanelId
+    ) {
+      window.history.replaceState(marker, "");
+    } else {
+      window.history.pushState(marker, "");
+    }
     let markerOnStack = true;
 
     const handlePopState = (event: PopStateEvent) => {
@@ -273,7 +300,7 @@ export function DetailPanel({
   );
 
   return (
-    <ParentDetailPanelContext.Provider value={registerNestedPanel}>
+    <ParentDetailPanelContext.Provider value={panelContext}>
       {createPortal(panel, portalTarget)}
     </ParentDetailPanelContext.Provider>
   );

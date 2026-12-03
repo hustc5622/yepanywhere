@@ -35,6 +35,7 @@ import { SessionTitleGenerationStatus } from "../components/SessionTitleGenerati
 import { SideConversationPanel } from "../components/SideConversationPanel";
 import { SubagentDetailProvider } from "../components/SubagentDetailProvider";
 import { TranscriptRendererProvider } from "../components/TranscriptRendererProvider";
+import { SwarmBoardProvider } from "../components/blocks/DisplaySwarmCard";
 import {
   StreamingMarkdownProvider,
   useStreamingMarkdownContext,
@@ -732,7 +733,7 @@ function SessionPageContent({
       projectId,
       provider: effectiveProvider,
       sessionId: actualSessionId ?? sessionId,
-      refreshKey: `${status.owner}:${ownedProcessId ?? ""}`,
+      refreshKey: `${status.owner}:${ownedProcessId ?? ""}:${processState === "idle" ? "idle" : "busy"}`,
     });
   const codexSkills = useMemo<CodexSkillCommand[]>(
     () =>
@@ -779,6 +780,20 @@ function SessionPageContent({
   );
   const supportsThinkingToggle =
     currentProviderInfo?.supportsThinkingToggle ?? true;
+  // Pre-boot an idle agy ACP process while viewing an unowned agy session so
+  // the next message does not pay the full cold startup (~4s+) on send.
+  useEffect(() => {
+    if (
+      effectiveProvider !== "agy" ||
+      !pageVisible ||
+      !projectId ||
+      status.owner !== "none" ||
+      !session?.id
+    ) {
+      return;
+    }
+    void api.warmAgySession({ projectId }).catch(() => undefined);
+  }, [effectiveProvider, pageVisible, projectId, session?.id, status.owner]);
   const supportsSlashCommands = currentProviderInfo?.supportsSlashCommands;
   // The Codex CLI lists `/fast` when the session's model offers the tier.
   const codexFastMode =
@@ -1421,7 +1436,9 @@ function SessionPageContent({
       // through the prompt parent.
       if (editRewind) {
         const model = session?.model ?? getModelSetting();
-        const thinking = getThinkingSetting();
+        const thinking = supportsThinkingToggle
+          ? getThinkingSetting()
+          : undefined;
         const sessionOptions = {
           mode: permissionMode,
           model,
@@ -1592,7 +1609,9 @@ function SessionPageContent({
         // Use session's existing model if available (important for non-Claude providers),
         // otherwise fall back to user's model preference for new Claude sessions
         const model = session?.model ?? getModelSetting();
-        const thinking = getThinkingSetting();
+        const thinking = supportsThinkingToggle
+          ? getThinkingSetting()
+          : undefined;
         // Use effectiveProvider to ensure correct provider even if session data hasn't loaded
         // effectiveProvider = session?.provider ?? initialProvider (from navigation state)
         const result = await api.resumeSession(
@@ -1632,7 +1651,9 @@ function SessionPageContent({
         }
       } else {
         // Queue to existing process with current permission mode and thinking setting
-        const thinking = getThinkingSetting();
+        const thinking = supportsThinkingToggle
+          ? getThinkingSetting()
+          : undefined;
         const result = await api.queueMessage(
           sessionId,
           text,
@@ -1664,7 +1685,9 @@ function SessionPageContent({
       if (is404 && !editRewind) {
         try {
           const model = session?.model ?? getModelSetting();
-          const thinking = getThinkingSetting();
+          const thinking = supportsThinkingToggle
+            ? getThinkingSetting()
+            : undefined;
           const result = await api.resumeSession(
             projectId,
             sessionId,
@@ -1784,7 +1807,9 @@ function SessionPageContent({
     }
 
     try {
-      const thinking = getThinkingSetting();
+      const thinking = supportsThinkingToggle
+        ? getThinkingSetting()
+        : undefined;
       const resolvedCodexInputs =
         effectiveProvider === "codex"
           ? resolveCodexSkillInputs(text, codexSkills)
@@ -2993,7 +3018,9 @@ function SessionPageContent({
       projectPath={project?.path ?? null}
       sessionId={actualSessionId}
     >
-      {content}
+      <SwarmBoardProvider projectId={projectId} sessionId={actualSessionId}>
+        {content}
+      </SwarmBoardProvider>
     </SubagentDetailProvider>
   );
 }

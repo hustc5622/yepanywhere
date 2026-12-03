@@ -245,6 +245,28 @@ export function buildSessionDisplayRenderItems(
               : [source],
           });
           break;
+        case "artifact":
+          items.push({
+            type: "display_artifact",
+            id: segment.id,
+            artifact: segment,
+            projectId: options.projectId,
+            sessionId: page.sessionId,
+            ...(options.branchId ? { branchId: options.branchId } : {}),
+            sourceMessages: [source],
+          });
+          break;
+        case "swarm":
+          items.push({
+            type: "display_swarm",
+            id: segment.id,
+            swarm: segment,
+            projectId: options.projectId,
+            sessionId: page.sessionId,
+            ...(options.branchId ? { branchId: options.branchId } : {}),
+            sourceMessages: [source],
+          });
+          break;
         case "notice":
           if (segment.kind === "agent_wait" && segment.agentWait) {
             items.push({

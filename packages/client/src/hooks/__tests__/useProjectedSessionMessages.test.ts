@@ -506,6 +506,51 @@ describe("projected session messages", () => {
     });
     expect(api.getSessionDisplayView).toHaveBeenCalledTimes(2);
   });
+
+  it("keeps the refreshed Swarm card in the turn that owns its position across pages", async () => {
+    const latest = snapshot(4);
+    const swarm = (turnId: string, version: number) => ({
+      type: "segment" as const,
+      id: "swarm",
+      turnId,
+      segment: {
+        type: "swarm" as const,
+        id: "swarm",
+        title: `Board ${version}`,
+        version,
+      },
+    });
+    api.getSessionDisplayView.mockResolvedValue({
+      ...latest,
+      olderCursor: "older",
+      nodes: [...latest.nodes, swarm("turn:t1", 2)],
+    });
+    const { result } = renderHook(() => useProjectedSessionMessages(options));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    api.getSessionDisplayView.mockResolvedValue({
+      ...snapshot(1),
+      nodes: [
+        {
+          type: "question",
+          id: "old",
+          turnId: "turn:old",
+          question: { messageId: "old", content: "Earlier" },
+        },
+        swarm("turn:old", 1),
+      ],
+    });
+    await act(async () => {
+      await result.current.loadOlderMessages();
+    });
+    const turns = result.current.displayPage?.turns;
+    expect(turns?.map((turn) => turn.question?.messageId)).toEqual([
+      "old",
+      "u1",
+    ]);
+    expect(turns?.[0]?.segments).toEqual([
+      expect.objectContaining({ type: "swarm", title: "Board 2" }),
+    ]);
+  });
 });
 
 describe("projected session messages with a connected socket", () => {

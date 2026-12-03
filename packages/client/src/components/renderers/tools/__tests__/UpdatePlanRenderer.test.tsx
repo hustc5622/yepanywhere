@@ -68,4 +68,34 @@ describe("UpdatePlanRenderer", () => {
 
     expect(screen.getByText("Could not persist plan")).toBeDefined();
   });
+
+  it("omits redundant OK trailing status from Antigravity update_steps", () => {
+    render(
+      <div>
+        {updatePlanRenderer.renderInline?.(
+          {
+            plan: [
+              { step: "Inspect read bug", status: "completed" },
+              { step: "Verify unit tests", status: "in_progress" },
+            ],
+          },
+          "OK",
+          false,
+          "complete",
+          renderContext,
+        )}
+      </div>,
+    );
+
+    expect(screen.getByText("1/2 complete")).toBeDefined();
+    expect(screen.queryByText("OK")).toBeNull();
+    expect(
+      updatePlanRenderer.getResultSummary?.("OK", false, {
+        plan: [
+          { step: "Inspect read bug", status: "completed" },
+          { step: "Verify unit tests", status: "in_progress" },
+        ],
+      }),
+    ).toBe("1/2 complete");
+  });
 });

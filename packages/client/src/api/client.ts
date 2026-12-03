@@ -1,5 +1,6 @@
 import type {
   AgentCommandListing,
+  AgySwarmSnapshotResponse,
   ProjectGitFetchResponse,
   SessionDisplayGroupPage,
   SessionDisplayProcessPage,
@@ -1373,6 +1374,13 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  warmAgySession: (body: { projectId: string }) =>
+    fetchJSON<{ ok: true }>("/providers/agy/warm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
   getProjects: () => fetchJSON<{ projects: Project[] }>("/projects"),
 
   /**
@@ -1750,6 +1758,27 @@ export const api = {
     fetchJSON<{ mappings: AgentMapping[] }>(
       `/projects/${projectId}/sessions/${sessionId}/agents`,
     ),
+
+  /**
+   * Read the native Antigravity Swarm roster, live worker states, and board messages.
+   */
+  getSessionSwarm: (
+    projectId: string,
+    sessionId: string,
+    options?: { sinceSeq?: number; limit?: number },
+  ) => {
+    const params = new URLSearchParams();
+    if (options?.sinceSeq !== undefined) {
+      params.set("sinceSeq", String(options.sinceSeq));
+    }
+    if (options?.limit !== undefined) {
+      params.set("limit", String(options.limit));
+    }
+    const qs = params.toString();
+    return fetchJSON<AgySwarmSnapshotResponse>(
+      `/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/swarm${qs ? `?${qs}` : ""}`,
+    );
+  },
 
   startSession: (
     projectId: string,

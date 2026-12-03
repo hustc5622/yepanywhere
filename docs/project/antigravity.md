@@ -67,14 +67,15 @@ NO_PROXY=localhost,127.0.0.1,::1,*.local,api.deepseek.com
 ## 会话与接管
 
 - 新建用 `session/new`；接管或继续用 `session/resume`（不回放历史），失败时退回 `session/load`。接管失败时不会偷偷新建会话。
+- 预热池：`agy` 为约 230 MB 的静态二进制，且首次收到 session 级请求时才启动内嵌语言服务、读取钥匙串并请求 `loadCodeAssist`/`fetchAvailableModels`（冷启动通常 3～5 秒）。打开新建会话页选中 Antigravity，或打开未运行的 `agy` 会话页时，前端调用 `POST /api/providers/agy/warm` 在 runtime 进程内预热至多 1 个空闲 `agy acp`（先 `initialize` 再发只读 `session/list`，不产生空会话，5 分钟空闲过期，切换项目时淘汰旧进程，登录/登出与 runtime 退出时清理）；真正发起 `session/new` 或 `session/resume` 时直接复用该进程。实现：`packages/server/src/sdk/providers/agy-prepare.ts`。
 - resume/load 之后，agy 会把模型、thinking level 和执行模式重置为账号默认值。Yep 每次启动进程后都会重新下发当前选择。
-- 模型：`agy models` 输出 slug，档位编码在 slug 里（`gemini-4-neon-high`）。Yep 按家族显示（`gemini-4-neon`），档位作为推理强度（`low`/`medium`/`high`/`xhigh`），通过 ACP `session/set_config_option` 的 `model` 和 `thought_level` 下发。只有一个档位的模型保留完整 slug（如 `gpt-oss-120b-medium`）。家族不支持所选档位时，保留 agy 默认档位，不让本轮失败。
+- 模型：`agy models` 输出 slug，档位编码在 slug 里（`gemini-4-neon-high`）。Yep 按家族显示（`gemini-4-neon`），档位作为推理强度（`low`/`medium`/`high`/`xhigh`），通过 ACP `session/set_config_option` 的 `model` 和 `thought_level` 下发。只有一个档位的模型保留完整 slug（如 `gpt-oss-120b-medium`）。家族不支持所选档位时，保留 agy 默认档位，不让本轮失败。发后续消息时若 `reasoningEffort` 变化，Supervisor 通过 `setReasoningEffort` 原地切换，不重启进程，也不受 Claude 全局 thinking 开关影响。
 - 执行模式：Yep `default` / `acceptEdits` / `auto` / `plan` 分别映射到 agy 的 `default` / `accept-edits` / `auto` / `plan`（`session/set_mode`）。`bypassPermissions` 使用最宽松的原生模式（有 `auto` 用 `auto`，否则用 `accept-edits`），agy 仍然询问的请求由 Yep 自动批准。`auto` 需要终端沙箱，企业账号不可用；不可用时回退为 `default`。agy 自己的 `permissions` 规则始终先生效。
 - 审批：agy 先应用自己的模式和规则，需要确认时才发 `session/request_permission`，选项只有 `allow`（allow_once）和 `deny`（reject_once）。Yep 不会二次自动批准（bypass 除外）。拒绝后 agy 直接结束本轮。
 - 提问：Yep 声明了 `elicitation.form`，`ask_question` 通过 `elicitation/create` 发来表单（`q1` 的 `oneOf` 选项加 `q1_other` 自由输入），映射到 Yep 的 AskUserQuestion 面板。
 - 插入消息（steer）：轮次进行中再发一次 `session/prompt`，agy 会把它并入当前轮。前一个 prompt 请求立即以 `end_turn` 返回，本轮的结果归属到最新的请求，provider 以最新请求结束为本轮结束。
 - 中断：`session/cancel`，进行中的工具调用标为 failed，prompt 返回 `stopReason: "cancelled"`。
-- slash 命令来自 ACP `available_commands_update`（`/goal`、`/compact`、`/plan`、`/schedule` 等），作为普通 prompt 文本发送即可。`/model`、`/usage` 这类由 CLI 自己回答的命令不走 ACP。
+- slash 命令与 Skills：均来自 ACP `available_commands_update`（内置 `/goal`、`/compact`、`/plan`、`/schedule` 等，以及项目 `.agents/skills` / `.agent/skills` / `_agents/skills` / `_agent/skills`、`~/.gemini/config/skills`、`~/.agents/skills` 与内置目录中未设 `disable-slash-command: true` 的全部技能），统一在输入框 `/` 菜单触发（不走 Codex 专属的 `$` 前缀），作为普通 prompt 文本发送即可。`/model`、`/usage` 这类由 CLI 自己回答的命令不走 ACP。`AgentCommandService` 会结合本地技能目录扫描为 `agy` 上报的技能补上 `source: "skill"`（「技能」角标，排除与 9 个内置命令同名的条目），并把快照时间（进程启动时间或 `agent-commands.json` 缓存 `updatedAt`）之后新落盘的 `SKILL.md` 自动合并进 `/` 列表，使本轮刚创建的 Skill 无需重启会话即可在 `/` 菜单中立即可见。
 - 工具名：ACP SDK 解析消息时会丢掉 agy 私有的 `tool_call.name`，provider 通过 `ACPClient.setRawMessageObserver` 从原始帧里记录它；没记录到时按参数形状推断（`CommandLine` 对应 `run_command`，依此类推）。映射到 Yep renderer 的规则在 `packages/server/src/sessions/agy-tools.ts`。
 
 ## agent 自己发起的轮次
@@ -115,6 +116,26 @@ agy 的后台命令和计时器结束时，agy 会在没有 prompt 的情况下�
 - 已知限制：不能真正恢复「运行中那一轮的前半段」——主任务还在推进时，旁路拿到的是上一轮结束时的快照加当前请求原文；用户 `/btw` 原生实现同样不继承未完成的轮次。agy 自己发起的唤醒轮次期间的旁路同理。
 - 实现：`packages/server/src/side-conversations/agy.ts`（fork 选点、只读判定、设置预检、事件映射）、`agy-registry.ts`（临时会话注册表）、`packages/server/src/sdk/providers/agy-acp-tools.ts`（与主 provider 共用的工具名、结果文本、模型切换）、`acp/client.ts`（`_meta`、`session/close`、进程退出回调）。测试：`packages/server/test/side-conversations/agy.test.ts`（模拟 agy 覆盖分叉选点与回退、只读审批、拒绝提示、空上下文、注册表隐藏与清理、设置冲突）。
 
+## 原生 `/swarm` 协作与子 Agent 关联
+
+Antigravity CLI（核对版本 `1.5.21`）提供两套独立能力：一是单会话推理编排模型 `Orchestrator (Carbon / Neon / Argon)`（`gemini-pro-orchestrator*`），二是基于内置 `native_swarm` 技能的多会话并行协作模式 `/swarm`（以及常规 `invoke_subagent` 子会话）。Yep 对 `/swarm` 与子 Agent 提供完整只读解析与看板支持：
+
+- **落盘结构（严格只读）**：
+  - 主会话开启 `/swarm` 后，在 `~/.gemini/antigravity-cli/brain/<coordId>/.system_generated/swarm/` 下维护 `members.json`（成员名册、`conversation_id`、`role`、`applied_model`、`workspace_mode`、`killed`、`last_read_seq` 等）、`board.jsonl`（追加式共享留言板与多频道 `control` 控制行）、可选的 `plan.json` 与 `view.json`（或 narrator 目录下的 `swarm_view/view.json`，限制 `<= 64 KB`）。
+  - 每个 Swarm 成员与 `invoke_subagent` 子会话都是独立对话，在 `conversation_summaries.db` 中记录 `parent_conversation_id = <父会话 id>`（因此顶层会话列表 `WHERE parent_conversation_id = ''` 自动隐藏子会话）。
+  - Swarm Worker 会话没有 `USER_INPUT` 步骤，其初始任务 brief 与留言板唤醒均以 `SYSTEM_MESSAGE` 注入；`buildAgyPiSession` 在读取子会话时开启 `includeSystemAssignments: true`，提取派工指令并跳过紧邻的冗余 `[swarm] new board message #N` 门铃提示，使子会话抽屉顶部直接呈现收到的完整任务说明。
+- **实时流与进程保活**：
+  - `swarm`、`read_board`、`post_message`、`invoke_subagent` 等在 ACP 实时流中直接通过 `rawOutput` 返回 JSON 对象（无 `.output` 字符串字段），`agyToolResultText` 将非空对象序列化为 JSON 字符串，保持实时流与落盘 `transcript_full.jsonl` 一致。
+  - `swarm{action:"add"}` 秒级返回后主会话可能结束当前轮次等待慢速 Worker 回帖；`AgyProvider.hasPendingBackgroundWork()` 通过 `hasActiveAgySwarmWorkersSync` 检查是否存在仍在运行（未进入 `waiting` 且未 `killed`）的业务 Worker 或刚到达的未读留言板唤醒消息，确保后台协作期间主 `agy acp` 进程不会被 Supervisor 空闲回收，同时将主会话状态准确标为后台运行。
+- **子会话树与 API**：
+  - `AgySessionReader` 合并 `members.json`、父会话 `swarm add` / `invoke_subagent` 工具调用结果及 `conversation_summaries.db`（只读）构建 `getAgentMappings`、`getAgentSession` 与多级祖先校验的 `getAgentSessionInTree`（覆盖 Worker 自建的嵌套 helper）。
+  - 新增只读端点 `GET /api/projects/:projectId/sessions/:sessionId/swarm[?sinceSeq=&limit=]`，返回区分业务 `workers` 与系统辅助角色 `auxiliaryMembers`（`narrator`、`monitor` 及其 `-N` 替换实例）的完整快照。
+- **前端实时看板与结构化工具渲染**：
+  - `SessionDisplayReducer` 与 `display-projection` 为整场 `/swarm` 会话维护唯一置顶的 `swarm` 段落（留在折叠的 `process` 步骤块之外，随每次 Swarm 工具调用递增 `version`）。
+  - `DisplaySwarmCard` 与右侧滑出面板 `SwarmBoardProvider` 突出展示业务 Worker（`@name`、生效模型如 `Gemini 4 Carbon (Low)` / `Gemini 4 Neon (Low)`、配额耗尽告警、实时动作摘要与「查看对话 →」按钮），将 `narrator` / `monitor` 默认收起在折叠的辅助角色区，并提供支持多频道筛选的「留言板」消息流视图（活跃期间每 3 秒按需轮询）。
+  - `TextBlock` 自动将回复末尾仅对终端有效的 `Run /swarm board (default shortcut alt+s) to open the live board.` 转化为「打开 Swarm 实时看板」按钮；`AgySwarmRenderer` 为 `swarm`、`read_board`、`post_message`、`swarm_wait`、`agy_send_message`、`agy_manage_subagents` 提供专属结构化渲染（避免 `send_message` 与 Codex 同名工具冲突）。
+- 实现：`packages/server/src/sessions/agy-swarm.ts`、`agy-reader.ts`、`agy-store.ts`、`agy-tools.ts`、`packages/client/src/components/blocks/DisplaySwarmCard.tsx`、`packages/client/src/components/renderers/tools/AgySwarmRenderer.tsx`。测试：`packages/server/test/sessions/agy-swarm.test.ts`、`packages/client/src/components/blocks/__tests__/DisplaySwarmCard.test.tsx`。
+
 ## 数据来源（只读）
 
 - 会话目录：`~/.gemini/antigravity-cli/conversation_summaries.db` 的 `conversation_summaries` 表。只列出 `parent_conversation_id = ''`（排除子 agent 运行）且 `step_count > 0`（排除只建了会话、从未提问的）的记录。工作目录取自 `workspace_uris`：同一目录的真实路径和传入路径都出现时，取传入路径（即符号链接那种写法）。
@@ -127,7 +148,9 @@ agy 的后台命令和计时器结束时，agy 会在没有 prompt 的情况下�
 - tool call id：transcript 里没有 id。reader 从 `conversations/<id>.db` 的 `steps.step_payload`（protobuf）里扫描 `call_<digits>`，让历史记录和实时流用同一个 id（实时工具块因此可以和落盘记录去重）。扫不到时退回 `agy-call-<step>-<n>`。
 - 文件变化：监听 `brain/` 目录下的 `transcript_full.jsonl`。终端里的 `agy` 正在运行的会话，会被 ExternalSessionTracker 标记为外部活动。
 - 展示：和 Pi、MiniMax Code 一样，实时通道只转发工具块，正文以磁盘快照为准，按 step 整段出现。
-- 折叠：agy 一个 prompt 由多个 planner step 串起来，中途可能有多段面向用户的正文。reader 把以下两种 step 的正文标为 `final_answer`（`annotateAgyReplyPhases`），让它们留在「已完成」折叠外，并把工作过程切成前后几段：一是只有正文、没有工具调用的 step（agy 交还控制，比如等后台任务时的进度说明，或最终答复）；二是正文和 `ask_question` 在同一个 step（向用户提问前给出的报告）。正文配普通工具调用的（「我先看看 X」）仍然折叠。历史里的 thinking 也会显示在折叠区里。
+- 折叠：agy 一个 prompt 由多个 planner step 串起来，中途可能有多段面向用户的正文，而且 agy 内置的 `<artifacts>` 提示词要求模型在生成长篇报告时写入 `brain/<id>/` 下的文件（附带 `ArtifactMetadata.UserFacing = true`）且不在最终聊天回复中重复正文。Yep 的展示处理：
+  - `UserFacing` Artifact 卡片：`write_file`/`edit_file` 等携带 `ArtifactMetadata.UserFacing = true` 时，`agy-tools` 提取标题、摘要与更新标记，`SessionDisplayReducer` 生成独立的 `artifact` 展示段并置于「已完成」折叠块之外，前端渲染为带摘要的报告卡片，支持一键在对话内展开阅读完整 Markdown 或在右侧预览面板打开（失败的写入会自动移除）。
+  - 正文保留折叠外：reader（`annotateAgyReplyPhases`）将三类 step 的正文标为 `final_answer` 留在折叠外并切分前后工作段：一是只有正文、没有工具调用的 step（agy 交还控制或最终答复）；二是正文伴随 `ask_question` 的 step；三是伴随工具调用但本身是结构化正式答复的 step（含标题、表格、代码块、分隔线，或多点列表/多段落长解答）。单句工作过渡说明（「我先看看 X」、「已完成盘点，接下来输出报告」）和历史 thinking 仍收在折叠区里。
 - 上下文用量：取最后一个带 token 的 `PLANNER_RESPONSE` 的 `input_tokens + cache_read_tokens + output_tokens`。窗口不用 ACP `usage_update.size`（恒为 `1048576`，是模型原始窗口），而用 agy 实际压缩的上限：agy 二进制里 `model_profiles` 的 `CASCADE_USE_EXPERIMENT_CHECKPOINTER.max_token_limit`，下一次请求会超过它时写 `CHECKPOINT`。按本机 agy 1.5.16 核对：Gemini 4 Carbon（`MODEL_PLACEHOLDER_M427` → `M417`，512000，原始 1M 统一窗口但 agy 仍按 512K 压缩）、Gemini 4 Argon（`MODEL_PLACEHOLDER_M417`，512000，实测约 51 万压缩）、Gemini 4 Neon / Hydrogen（`M432`/`M465`，512000）、Orchestrator (Carbon)（`MODEL_PLACEHOLDER_M667`，512000，执行器 `M669` → `M432`）、Gemini 3.8 Flash（`MODEL_PLACEHOLDER_M318`/`M319`/`M320` → `M318`，256000，实测约 25.4 万压缩）。对应表在 `packages/shared/src/app-types.ts` 的 `getAgyContextWindow`（Gemini 4 / Orchestrator 512K，Flash、Claude 256K，GPT-OSS 80K，其他 256K）；reader 以 provider `agy` 解析窗口（不走 Pi 网关表的 Gemini 1M），模型目录也带上这个值。升级 agy 后可用 `strings ~/.local/bin/agy | grep max_token_limit` 和 `~/.gemini/antigravity-cli/log/` 里的 `Switching model ... (enum: …)` 复核。
 - `AGY_DATA_DIR` 是 Yep 专用的覆盖项（测试和诊断用），默认值是 `~/.gemini/antigravity-cli`。Yep 从不写 agy 的数据库或 transcript；归档 agy 会话只写 Yep 自己的元数据。
 
@@ -137,7 +160,6 @@ agy 的后台命令和计时器结束时，agy 会在没有 prompt 的情况下�
 - 逐字流式显示正文：ACP 会推送正文增量，但为了和磁盘记录对齐，展示层按 step 整段显示。ACP 也不推送 thinking，thinking 只在历史里出现。
 - 多账号：未实现（`--app-data-dir` 能否隔离 keychain 还没验证）。界面也不显示账号邮箱：agy 不对外提供邮箱，只在日志里出现。
 - MCP 注入：ACP 的 `session/new` 支持 `mcpServers`，HTTP 类 MCP 需要 `--process-per-session`，目前尚未接入。
-- 子 agent transcript 关联（`invoke_subagent`，会话目录里有 `parent_conversation_id`）。
 
 ## 参考与验证
 

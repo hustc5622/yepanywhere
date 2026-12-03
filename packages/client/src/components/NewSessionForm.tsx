@@ -1552,6 +1552,15 @@ export function NewSessionForm({
       .catch(() => undefined);
   }, [cursorPrepareModel, mode, projectId, selectedProvider]);
 
+  const canWarmAgy =
+    selectedProvider === "agy" &&
+    selectedProviderInfo?.installed === true &&
+    selectedProviderInfo.authenticated;
+  useEffect(() => {
+    if (!canWarmAgy || !projectId) return;
+    void api.warmAgySession({ projectId }).catch(() => undefined);
+  }, [canWarmAgy, projectId]);
+
   useEffect(
     () => () => {
       const key = cursorPrepareKeyRef.current;

@@ -231,4 +231,65 @@ describe("ReadRenderer", () => {
       (await screen.findByRole("img", { name: "c-1.png" })).getAttribute("src"),
     ).toBe("/api/fs/raw?path=%2Ftmp%2Fpw%2Fc-1.png");
   });
+
+  it("does not render Failed to read file for empty live ACP read results", () => {
+    const input = {
+      file_path: "/repo/packages/server/src/supervisor/Supervisor.ts",
+      offset: 1400,
+      limit: 61,
+    };
+
+    render(
+      <div>
+        {readRenderer.renderToolResult("", false, renderContext, input)}
+      </div>,
+    );
+
+    expect(screen.queryByText("Failed to read file")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: /Supervisor\.ts/i }),
+    ).toBeDefined();
+    expect(screen.queryByText(/lines 1400-1399/)).toBeNull();
+  });
+
+  it("parses Antigravity numbered range headers and partial byte-truncated headers", () => {
+    const agyRangeOutput = [
+      "Showing lines 1400-1402 of 2520",
+      "1400: const first = 1;",
+      "1401: const second = 2;",
+      "1402: const third = 3;",
+    ].join("\n");
+
+    render(
+      <div>
+        {readRenderer.renderToolResult(agyRangeOutput, false, renderContext, {
+          file_path: "/repo/Supervisor.ts",
+          offset: 1400,
+          limit: 3,
+        })}
+      </div>,
+    );
+
+    expect(screen.queryByText("Failed to read file")).toBeNull();
+    expect(screen.getByText(/\(lines 1400-1402\)/)).toBeDefined();
+    expect(screen.getByText("3 of 2520 lines")).toBeDefined();
+
+    cleanup();
+
+    const agyPartialOutput = [
+      "Partial read (lines 1-2 of 1135). Showing bytes 0-40 of 68808 in this line range, truncated at the 46080-byte limit.",
+      "1: # Changelog",
+      "2: ",
+    ].join("\n");
+
+    render(
+      <div>
+        {readRenderer.renderToolResult(agyPartialOutput, false, renderContext, {
+          file_path: "/repo/CHANGELOG.md",
+        })}
+      </div>,
+    );
+
+    expect(screen.getByText("2 of 1135 lines")).toBeDefined();
+  });
 });

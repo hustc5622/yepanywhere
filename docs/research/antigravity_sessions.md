@@ -1,5 +1,9 @@
 # AntiGravity Session Storage Findings
 
+> [!NOTE]
+> Historical research note on early Antigravity desktop IDE storage (`~/.gemini/antigravity/conversations/*.pb`).
+> Google's Antigravity CLI (`agy`, `~/.gemini/antigravity-cli`) **is now fully supported** in Yep Anywhere as the `agy` provider — see [`docs/project/antigravity.md`](../project/antigravity.md) for current architecture and protocol details.
+
 ## Overview
 Investigation into discrepancies between YepAnywhere session visibility and AntiGravity storage.
 

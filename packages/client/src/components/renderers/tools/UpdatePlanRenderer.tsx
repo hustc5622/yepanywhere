@@ -53,6 +53,12 @@ function extractResultMessage(result: unknown): string | undefined {
   return undefined;
 }
 
+function isDefaultPlanResultMessage(message: string | undefined): boolean {
+  if (!message) return false;
+  const lower = message.toLowerCase();
+  return lower === "plan updated" || lower === "ok";
+}
+
 export const updatePlanRenderer: ToolRenderer<
   UpdatePlanInput,
   UpdatePlanResult
@@ -87,7 +93,9 @@ export const updatePlanRenderer: ToolRenderer<
       }
       return (
         <div className="task-checklist-empty">
-          {resultMessage || "Plan updated"}
+          {resultMessage && !isDefaultPlanResultMessage(resultMessage)
+            ? resultMessage
+            : "Plan updated"}
         </div>
       );
     }
@@ -95,7 +103,7 @@ export const updatePlanRenderer: ToolRenderer<
     const trailingMessage =
       status !== "pending" &&
       resultMessage &&
-      resultMessage.toLowerCase() !== "plan updated"
+      !isDefaultPlanResultMessage(resultMessage)
         ? resultMessage
         : undefined;
 
@@ -117,10 +125,15 @@ export const updatePlanRenderer: ToolRenderer<
     return getChecklistSummary(steps);
   },
 
-  getResultSummary(result, isError) {
+  getResultSummary(result, isError, input) {
     if (isError) {
       return "Error";
     }
-    return extractResultMessage(result) || "Plan updated";
+    const message = extractResultMessage(result);
+    if (message && !isDefaultPlanResultMessage(message)) {
+      return message;
+    }
+    const steps = extractPlanSteps(input);
+    return steps.length > 0 ? getChecklistSummary(steps) : "Plan updated";
   },
 };

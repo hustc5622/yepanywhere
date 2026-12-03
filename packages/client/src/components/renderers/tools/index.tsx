@@ -150,6 +150,7 @@ const fallbackToolRenderer: ToolRenderer = {
 export const toolRegistry = new ToolRendererRegistry(fallbackToolRenderer);
 
 // Import and register tool renderers
+import { agySwarmRenderers } from "./AgySwarmRenderer";
 import { askUserQuestionRenderer } from "./AskUserQuestionRenderer";
 import { bashOutputRenderer } from "./BashOutputRenderer";
 import { bashRenderer } from "./BashRenderer";
@@ -197,6 +198,11 @@ toolRegistry.register(writeStdinRenderer);
 // Codex-specific tools
 toolRegistry.register(viewImageRenderer);
 for (const renderer of codexCollaborationRenderers) {
+  toolRegistry.register(renderer);
+}
+
+// Antigravity Swarm & Subagent tools
+for (const renderer of agySwarmRenderers) {
   toolRegistry.register(renderer);
 }
 

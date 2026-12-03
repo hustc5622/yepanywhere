@@ -651,6 +651,33 @@ function AgentSwarmInline({
  * Task inline entry point. Routes a single-child call to {@link SubagentCard}
  * and a multi-child (AgentSwarm) fan-out to {@link AgentSwarmInline}.
  */
+const CONVERSATION_ID_KEY_RE =
+  /(?:conversationId|conversation_id)["']?\s*[:=]\s*["']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/iu;
+
+function extractAgyConversationIdFromTaskResult(
+  result: TaskResult | undefined,
+): string | undefined {
+  if (!result) return undefined;
+  const raw =
+    typeof result.content === "string"
+      ? result.content
+      : typeof result === "string"
+        ? result
+        : undefined;
+  if (!raw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const rec = parsed as Record<string, unknown>;
+      const id = rec.conversationId ?? rec.conversation_id;
+      if (typeof id === "string" && id.trim()) return id.trim();
+    }
+  } catch {
+    // Fallback to explicit key match in plain text output
+  }
+  return CONVERSATION_ID_KEY_RE.exec(raw)?.[1];
+}
+
 function TaskInline({
   input,
   result,
@@ -679,7 +706,8 @@ function TaskInline({
     if (fromMulti && fromMulti.length > 0) return fromMulti;
     const single =
       result?.agentId ??
-      (toolUseId ? context?.toolUseToAgent.get(toolUseId) : undefined);
+      (toolUseId ? context?.toolUseToAgent.get(toolUseId) : undefined) ??
+      extractAgyConversationIdFromTaskResult(result);
     return single ? [single] : [];
   }, [toolUseId, context, result]);
 
