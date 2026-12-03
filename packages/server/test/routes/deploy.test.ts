@@ -361,4 +361,28 @@ describe("deployment status recovery", () => {
       (await (await routes.request("/jobs/fixture")).json()).job.status,
     ).toBe("running");
   });
+
+  it("skips hydrating non-running non-APK jobs when serving /status", async () => {
+    const { routes, jobPath, resultPath } = fixture({
+      status: "failed",
+      finishedAt: "2026-11-30T03:58:00.000Z",
+      exitCode: 1,
+      signal: null,
+    });
+    // Write a result file that would rewrite jobPath if /status hydrated
+    // already-terminal server jobs. /status must leave it untouched.
+    writeFileSync(
+      resultPath,
+      JSON.stringify({
+        exitCode: 0,
+        signal: null,
+        finishedAt: "2026-11-30T03:59:00.000Z",
+      }),
+    );
+    const response = await routes.request("/status");
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.currentJob).toBeNull();
+    expect(JSON.parse(readFileSync(jobPath, "utf8")).status).toBe("failed");
+  });
 });

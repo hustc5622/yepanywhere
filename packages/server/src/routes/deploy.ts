@@ -500,12 +500,19 @@ function getDeploymentJobApkBuildType(job: DeploymentJob): ApkBuildType {
   return job.args.includes("--debug") ? "debug" : "release";
 }
 
+function deploymentActionBuildsApk(action: DeploymentActionId): boolean {
+  return action === "full" || action === "apk" || action === "apk-build";
+}
+
 async function readSuccessfulApkBuildTimes(
   dataDir: string | undefined,
+  existingRecords?: DeploymentJobRecord[],
 ): Promise<Map<ApkBuildType, string>> {
-  const records = await listJobRecords(dataDir);
+  const records = (existingRecords ?? (await listJobRecords(dataDir))).filter(
+    (record) => deploymentActionBuildsApk(record.action),
+  );
   const jobs = await Promise.all(
-    records.map((record) => hydrateJob(dataDir, record)),
+    records.map((record) => hydrateJob(dataDir, record, { includeLog: false })),
   );
   const buildTimes = new Map<ApkBuildType, string>();
 
@@ -599,8 +606,13 @@ async function readLogTail(logPath: string): Promise<string> {
     const handle = await fsp.open(logPath, "r");
     try {
       const buffer = Buffer.alloc(length);
-      await handle.read(buffer, 0, length, start);
-      return buffer.toString("utf-8");
+      const { bytesRead } = await handle.read(buffer, 0, length, start);
+      let offset = 0;
+      if (start > 0) {
+        while (offset < bytesRead && (buffer.readUInt8(offset) & 0xc0) === 0x80)
+          offset++;
+      }
+      return buffer.toString("utf-8", offset, bytesRead);
     } finally {
       await handle.close();
     }
@@ -632,9 +644,13 @@ async function readJobResult(
 async function hydrateJob(
   dataDir: string | undefined,
   record: DeploymentJobRecord,
+  options?: { includeLog?: boolean },
 ): Promise<DeploymentJob> {
+  const includeLog = options?.includeLog !== false;
   let current = record;
-  const log = await readLogTail(record.logPath);
+  let log: string | undefined = includeLog
+    ? await readLogTail(record.logPath)
+    : undefined;
   const result = await readJobResult(record.resultPath);
   const stillStarting =
     record.pid === undefined &&
@@ -664,6 +680,7 @@ async function hydrateJob(
     !stillStarting &&
     !isProcessRunning(record.pid)
   ) {
+    log ??= await readLogTail(record.logPath);
     const now = new Date().toISOString();
     current = {
       ...record,
@@ -677,7 +694,7 @@ async function hydrateJob(
   }
 
   const { logPath: _logPath, resultPath: _resultPath, ...job } = current;
-  return { ...job, log };
+  return includeLog ? { ...job, log: log ?? "" } : job;
 }
 
 async function listJobRecords(
@@ -699,9 +716,11 @@ async function listJobRecords(
 
 async function findCurrentJob(
   dataDir: string | undefined,
+  existingRecords?: DeploymentJobRecord[],
 ): Promise<DeploymentJob | null> {
-  const records = await listJobRecords(dataDir);
-  records.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  const records = (existingRecords ?? (await listJobRecords(dataDir)))
+    .filter((record) => record.status === "running")
+    .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
   for (const record of records) {
     const job = await hydrateJob(dataDir, record);
     if (job.status === "running") return job;
@@ -820,9 +839,11 @@ async function buildStatus(
     readPackageVersion(availability.repoRoot),
     readStagedBuildInfo(availability.repoRoot),
   ]);
-  const currentJob = await findCurrentJob(options?.dataDir);
+  const records = await listJobRecords(options?.dataDir);
+  const currentJob = await findCurrentJob(options?.dataDir, records);
   const successfulApkBuildTimes = await readSuccessfulApkBuildTimes(
     options?.dataDir,
+    records,
   );
   const apkArtifacts = await readApkArtifacts(
     availability.repoRoot,
@@ -911,23 +932,26 @@ export async function startDeploymentJob(
       logPath,
       resultPath,
     };
-    const logFd = fs.openSync(logPath, "a");
-    const child = spawn(
-      process.execPath,
-      [runnerPath, resultPath, availability.scriptPath, ...args],
-      {
-        cwd: availability.repoRoot,
-        detached: true,
-        env: {
-          ...process.env,
-          YEP_DEPLOY_ENV_FILE_PRECEDENCE: "true",
-        },
-        stdio: ["ignore", logFd, logFd],
-      },
-    );
-    fs.closeSync(logFd);
-
+    let child: ReturnType<typeof spawn>;
     try {
+      const logFd = fs.openSync(logPath, "a");
+      try {
+        child = spawn(
+          process.execPath,
+          [runnerPath, resultPath, availability.scriptPath, ...args],
+          {
+            cwd: availability.repoRoot,
+            detached: true,
+            env: {
+              ...process.env,
+              YEP_DEPLOY_ENV_FILE_PRECEDENCE: "true",
+            },
+            stdio: ["ignore", logFd, logFd],
+          },
+        );
+      } finally {
+        fs.closeSync(logFd);
+      }
       await once(child, "spawn");
     } catch (error) {
       const finishedAt = new Date().toISOString();

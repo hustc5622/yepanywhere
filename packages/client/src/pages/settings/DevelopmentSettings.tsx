@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   type ApkBuildType,
@@ -140,6 +140,10 @@ export function DevelopmentSettings() {
     await reloadBackend();
   };
 
+  const deployJobRef = useRef(deployJob);
+  deployJobRef.current = deployJob;
+  const refetchedSucceededJobIdsRef = useRef<Set<string>>(new Set());
+
   const refreshDeployment = useCallback(async () => {
     try {
       const status = await api.getDeploymentStatus();
@@ -149,14 +153,19 @@ export function DevelopmentSettings() {
         typeof localStorage !== "undefined"
           ? localStorage.getItem(LAST_DEPLOY_JOB_KEY)
           : null;
-      const jobId = status.currentJob?.id ?? deployJob?.id ?? rememberedJobId;
+      const currentJob = deployJobRef.current;
+      const jobId = status.currentJob?.id ?? currentJob?.id ?? rememberedJobId;
       if (jobId) {
         try {
           const { job } = await api.getDeploymentJob(jobId);
           setDeployJob(job);
           if (isTerminalDeployJob(job)) {
             localStorage.removeItem(LAST_DEPLOY_JOB_KEY);
-            if (job.status === "succeeded") {
+            if (
+              job.status === "succeeded" &&
+              !refetchedSucceededJobIdsRef.current.has(job.id)
+            ) {
+              refetchedSucceededJobIdsRef.current.add(job.id);
               void refetchVersionFresh();
             }
           }
@@ -169,11 +178,11 @@ export function DevelopmentSettings() {
 
       setDeployError(null);
     } catch (err) {
-      if (deployJob?.status !== "running") {
+      if (deployJobRef.current?.status !== "running") {
         setDeployError(getErrorMessage(err));
       }
     }
-  }, [deployJob?.id, deployJob?.status, refetchVersionFresh]);
+  }, [refetchVersionFresh]);
 
   useEffect(() => {
     if (!shouldProbeDeployment) return;
@@ -189,9 +198,6 @@ export function DevelopmentSettings() {
           setDeployJob(job);
           if (isTerminalDeployJob(job)) {
             localStorage.removeItem(LAST_DEPLOY_JOB_KEY);
-            if (job.status === "succeeded") {
-              void refetchVersionFresh();
-            }
             void refreshDeployment();
           }
         })
@@ -201,12 +207,7 @@ export function DevelopmentSettings() {
         });
     }, 2500);
     return () => window.clearInterval(interval);
-  }, [
-    deployJob?.id,
-    deployJob?.status,
-    refetchVersionFresh,
-    refreshDeployment,
-  ]);
+  }, [deployJob?.id, deployJob?.status, refreshDeployment]);
 
   const handleStartDeployment = async (
     action: DeploymentActionId,

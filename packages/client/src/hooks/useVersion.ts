@@ -57,11 +57,14 @@ export function useVersion(options?: UseVersionOptions) {
     void fetchVersion(options?.freshOnMount ?? false);
   }, [enabled, fetchVersion, options?.freshOnMount]);
 
+  const refetch = useCallback(() => fetchVersion(false), [fetchVersion]);
+  const refetchFresh = useCallback(() => fetchVersion(true), [fetchVersion]);
+
   return {
     version,
     loading,
     error,
-    refetch: () => fetchVersion(false),
-    refetchFresh: () => fetchVersion(true),
+    refetch,
+    refetchFresh,
   };
 }
