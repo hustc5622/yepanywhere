@@ -95,6 +95,7 @@ describe("agy side read-only commands", () => {
       "read_url_content",
       "call_mcp_tool",
       "invoke_subagent",
+      "swarm",
       "unknown_tool",
     ])
       expect(allowAgySideTool(name, {})).toBe(false);

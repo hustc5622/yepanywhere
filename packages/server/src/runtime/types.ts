@@ -63,7 +63,7 @@ export type RuntimeSessionStartResponse =
 export type RuntimeQueueMessageResponse =
   | {
       success: true;
-      process: Pick<RuntimeStartedProcess, "id">;
+      process: Pick<RuntimeStartedProcess, "id" | "permissionMode">;
       restarted: boolean;
     }
   | { success: false; error: string };
@@ -271,6 +271,12 @@ export interface RuntimeController {
   }): Promise<void>;
   discardCursorPrepare(input: { cwd: string; model?: string }): Promise<void>;
   warmCursorAuth(input: { cwd: string; model?: string }): Promise<void>;
+  /**
+   * Antigravity warm state is in-memory in the process that claims it, so
+   * external mode runs warm/close inside the resident runtime.
+   */
+  warmAgy?(input: { cwd: string }): Promise<void>;
+  closeAgyWarm?(): Promise<void>;
   queueMessage(
     input: QueueRuntimeMessageRequest,
   ): Promise<RuntimeQueueMessageResponse>;

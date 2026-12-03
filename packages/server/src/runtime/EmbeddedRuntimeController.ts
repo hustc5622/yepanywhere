@@ -7,6 +7,10 @@ import type {
 } from "@yep-anywhere/shared";
 import { createStreamAugmenter, markSubagent } from "../augments/index.js";
 import {
+  closeAllAgyWarmClients,
+  warmAgyClient as warmAgyClientState,
+} from "../sdk/providers/agy-prepare.js";
+import {
   type CodexNativeCapabilities,
   codexControlFailure,
 } from "../sdk/providers/codex-controls.js";
@@ -194,6 +198,7 @@ export class EmbeddedRuntimeController implements RuntimeController {
 
     await this.supervisor.shutdown();
     await closeAllCursorPrepares();
+    await closeAllAgyWarmClients();
     await codexProvider.disposeBridgeSideConversations();
     for (const cleanup of this.journalSubscriptions.values()) cleanup();
     this.journalSubscriptions.clear();
@@ -233,6 +238,14 @@ export class EmbeddedRuntimeController implements RuntimeController {
 
   async warmCursorAuth(input: { cwd: string; model?: string }): Promise<void> {
     await warmCursorAuthState(input);
+  }
+
+  async warmAgy(input: { cwd: string }): Promise<void> {
+    await warmAgyClientState(input);
+  }
+
+  async closeAgyWarm(): Promise<void> {
+    await closeAllAgyWarmClients();
   }
 
   async listProcesses(): Promise<ProcessInfo[]> {
@@ -405,7 +418,10 @@ export class EmbeddedRuntimeController implements RuntimeController {
     await this.ensureJournalSubscription(result.process.sessionId);
     return {
       success: true,
-      process: { id: result.process.id },
+      process: {
+        id: result.process.id,
+        permissionMode: result.process.permissionMode,
+      },
       restarted: result.restarted,
     };
   }

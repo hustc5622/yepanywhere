@@ -59,6 +59,7 @@ function setup(
     steerFn,
     interruptFn,
     users,
+    push,
     endTurn: () =>
       push({ done: false, value: { type: "result", session_id: "session-1" } }),
   };
@@ -354,4 +355,110 @@ describe("interrupt and send", () => {
       expect(users).toHaveLength(0);
     },
   );
+
+  it("terminates with Process aborted instead of replaying a stale turn error on intentional abort", async () => {
+    const { process, push, endTurn } = setup();
+    const terminated: Array<{ reason: string; error?: Error }> = [];
+    process.subscribe((event) => {
+      if (event.type === "terminated") {
+        terminated.push({ reason: event.reason, error: event.error });
+      }
+    });
+
+    push({
+      done: false,
+      value: {
+        type: "error",
+        session_id: "session-1",
+        error: "workspace routing discovery failed",
+      } as SDKMessage,
+    });
+    endTurn();
+    await vi.waitFor(() => expect(process.state.type).toBe("idle"));
+
+    await process.abort();
+
+    expect(terminated).toHaveLength(1);
+    expect(terminated[0]?.reason).toBe("Process aborted");
+    expect(terminated[0]?.error).toBeUndefined();
+  });
+
+  it("uses getProviderExitError when a resident Codex process exits unexpectedly after an error", async () => {
+    const { process, push, endTurn } = setup();
+    const terminated: Array<{ reason: string; error?: Error }> = [];
+    process.subscribe((event) => {
+      if (event.type === "terminated") {
+        terminated.push({ reason: event.reason, error: event.error });
+      }
+    });
+
+    push({
+      done: false,
+      value: {
+        type: "error",
+        session_id: "session-1",
+        error: "workspace routing discovery failed",
+      } as SDKMessage,
+    });
+    endTurn();
+    await vi.waitFor(() => expect(process.state.type).toBe("idle"));
+
+    push({ done: true, value: undefined });
+    await vi.waitFor(() => expect(terminated).toHaveLength(1));
+
+    expect(terminated[0]?.reason).toBe("workspace routing discovery failed");
+    expect(terminated[0]?.error?.stack).toContain("getProviderExitError");
+    expect(terminated[0]?.error?.stack).not.toContain(
+      "getProviderInitializationError",
+    );
+  });
+
+  it("does not replay an earlier failed turn error when a later turn exits silently", async () => {
+    const { process, push, endTurn } = setup();
+    const terminated: Array<{ reason: string; error?: Error }> = [];
+    process.subscribe((event) => {
+      if (event.type === "terminated") {
+        terminated.push({ reason: event.reason, error: event.error });
+      }
+    });
+
+    // Turn 1 fails with a provider error and completes its turn boundary
+    push({
+      done: false,
+      value: {
+        type: "error",
+        session_id: "session-1",
+        error: "workspace routing discovery failed",
+      } as SDKMessage,
+    });
+    endTurn();
+    await vi.waitFor(() => expect(process.state.type).toBe("idle"));
+
+    // Turn 2 starts and emits activity, then the provider exits silently (EOF)
+    push({
+      done: false,
+      value: {
+        type: "user",
+        session_id: "session-1",
+        message: { role: "user", content: "Second prompt" },
+      } as SDKMessage,
+    });
+    push({
+      done: false,
+      value: {
+        type: "assistant",
+        session_id: "session-1",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "Working on it..." }],
+        },
+      } as SDKMessage,
+    });
+    push({ done: true, value: undefined });
+
+    await vi.waitFor(() => expect(terminated).toHaveLength(1));
+    expect(terminated[0]?.reason).not.toContain(
+      "workspace routing discovery failed",
+    );
+  });
 });

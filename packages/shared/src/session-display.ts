@@ -323,6 +323,38 @@ export const SessionDisplayProcessSegmentSchema = z
   })
   .strict();
 
+export const SessionDisplayArtifactSegmentSchema = z
+  .object({
+    type: z.literal("artifact"),
+    id: NonEmptyIdSchema,
+    filePath: z.string().min(1).max(4_096),
+    title: z.string().min(1).max(512).optional(),
+    summary: z
+      .string()
+      .min(1)
+      .max(SESSION_DISPLAY_MAX_NOTICE_LENGTH)
+      .optional(),
+    updated: z.literal(true).optional(),
+    requestFeedback: z.boolean().optional(),
+    timestamp: TimestampSchema.optional(),
+  })
+  .strict();
+
+export const SessionDisplaySwarmSegmentSchema = z
+  .object({
+    type: z.literal("swarm"),
+    id: NonEmptyIdSchema,
+    title: z.string().max(512).optional(),
+    memberNames: z.array(z.string().min(1).max(128)).max(64).optional(),
+    active: z.boolean().optional(),
+    version: z.number().int().nonnegative().optional(),
+    timestamp: TimestampSchema.optional(),
+  })
+  .strict();
+export type SessionDisplaySwarmSegment = z.infer<
+  typeof SessionDisplaySwarmSegmentSchema
+>;
+
 export const SessionDisplaySegmentSchema = z.discriminatedUnion("type", [
   SessionDisplayAssistantTextSegmentSchema,
   SessionDisplayThinkingSegmentSchema,
@@ -331,6 +363,8 @@ export const SessionDisplaySegmentSchema = z.discriminatedUnion("type", [
   SessionDisplayErrorSegmentSchema,
   SessionDisplayNoticeSegmentSchema,
   SessionDisplayProcessSegmentSchema,
+  SessionDisplayArtifactSegmentSchema,
+  SessionDisplaySwarmSegmentSchema,
 ]);
 
 /** Provider-native lifecycle projected onto one semantic turn. */

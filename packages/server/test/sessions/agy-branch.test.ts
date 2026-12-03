@@ -241,4 +241,186 @@ describe("agy edit-fork branch view", () => {
     const loaded = await reader([]).getSession(SOURCE, "p" as UrlProjectId);
     expect(loaded?.branchState).toBeUndefined();
   });
+
+  it("restores upload manifest paths rewritten across multi-hop agy forks and preserves branch matching", async () => {
+    const projectId = "L3c" as UrlProjectId;
+    const FORK2 = "44444444-5555-4666-8777-888888888888";
+    const uploadsRoot = await mkdtemp(join(tmpdir(), "agy-uploads-"));
+    const uploadsDir = join(uploadsRoot, "uploads");
+    try {
+      const fileA = "fc15ece8-0b5b-4210-9a03-f002c8b6522a_image.png";
+      const fileB = "02da5ea4-e91e-4d49-a036-ed984e99e192_my shot.png";
+      const fileInFork2 = "c6563398-2785-4d7d-9b6d-cb112cce3a55_image.png";
+      const deletedFile = "99999999-1111-4222-8333-444444444444_gone.png";
+
+      await mkdir(join(uploadsDir, projectId, SOURCE), { recursive: true });
+      await mkdir(join(uploadsDir, projectId, FORK2), { recursive: true });
+      await writeFile(join(uploadsDir, projectId, SOURCE, fileA), "png-a");
+      await writeFile(join(uploadsDir, projectId, SOURCE, fileB), "png-b");
+      await writeFile(
+        join(uploadsDir, projectId, FORK2, fileInFork2),
+        "png-fork2",
+      );
+
+      const makePromptWithUploads = (sessionId: string) =>
+        [
+          "check @[image.png] and @[my shot.png]",
+          "",
+          "User uploaded files:",
+          `- image.png (10.0 KB, image/png): ${uploadsDir}/${projectId}/${sessionId}/${fileA}`,
+          `- my shot.png (12.0 KB, image/png): ${uploadsDir}/${projectId}/${sessionId}/${fileB}`,
+          `- ref.png (10.0 KB, image/png): /api/projects/${projectId}/sessions/${sessionId}/upload/${encodeURIComponent(fileA)}`,
+        ].join("\n");
+
+      const sourceSteps = [
+        user(0, "2026-11-30T02:09:22Z", makePromptWithUploads(SOURCE)),
+        reply(1, "2026-11-30T02:09:30Z", "a1"),
+        user(2, "2026-11-30T02:10:00Z", "second"),
+        reply(3, "2026-11-30T02:10:05Z", "a2"),
+      ];
+      // Simulate agy ForkConversation rewriting SOURCE -> FORK -> FORK2 in text
+      const fork1Steps = [
+        user(0, "2026-11-30T02:09:22Z", makePromptWithUploads(FORK)),
+        reply(1, "2026-11-30T02:09:30Z", "a1"),
+        user(3, "2026-11-30T02:40:00Z", "second edited once"),
+        reply(4, "2026-11-30T02:40:05Z", "b2"),
+      ];
+      const fork2Steps = [
+        user(0, "2026-11-30T02:09:22Z", makePromptWithUploads(FORK2)),
+        reply(1, "2026-11-30T02:09:30Z", "a1"),
+        user(
+          3,
+          "2026-11-30T02:52:00Z",
+          [
+            "second edited twice @[image.png]",
+            "",
+            "User uploaded files:",
+            `- image.png (8.0 KB, image/png): ${uploadsDir}/${projectId}/${FORK2}/${fileInFork2}`,
+            `- gone.png (5.0 KB, image/png): ${uploadsDir}/${projectId}/${FORK2}/${deletedFile}`,
+          ].join("\n"),
+        ),
+        reply(4, "2026-11-30T02:52:05Z", "c2"),
+      ];
+
+      dataDir = await mkdtemp(join(tmpdir(), "agy-branch-uploads-"));
+      await mkdir(join(dataDir, "conversations"), { recursive: true });
+      const { DatabaseSync } = openSqlite();
+      const catalog = new DatabaseSync(
+        join(dataDir, "conversation_summaries.db"),
+      );
+      catalog.exec(`CREATE TABLE conversation_summaries (
+        conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '',
+        preview text NOT NULL DEFAULT '', step_count integer NOT NULL DEFAULT 0,
+        last_modified_time datetime NOT NULL, workspace_uris text NOT NULL,
+        status text NOT NULL DEFAULT '', parent_conversation_id text NOT NULL DEFAULT '',
+        last_user_input_time datetime NOT NULL)`);
+      const insert = catalog.prepare(
+        "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      );
+      for (const [id, steps, at] of [
+        [SOURCE, sourceSteps, "2026-11-30 02:10:05+00:00"],
+        [FORK, fork1Steps, "2026-11-30 02:40:05+00:00"],
+        [FORK2, fork2Steps, "2026-11-30 02:52:05+00:00"],
+      ] as const) {
+        const logs = join(dataDir, "brain", id, ".system_generated", "logs");
+        await mkdir(logs, { recursive: true });
+        await writeFile(
+          join(logs, "transcript_full.jsonl"),
+          `${steps.map((step) => JSON.stringify(step)).join("\n")}\n`,
+        );
+        insert.run(
+          id,
+          "Resume",
+          "Resume",
+          steps.length,
+          at,
+          JSON.stringify(["file:///w"]),
+          "CASCADE_RUN_STATUS_IDLE",
+          "",
+          at,
+        );
+      }
+      catalog.close();
+
+      const forkLineage: AgyForkLineage[] = [
+        {
+          sessionId: FORK,
+          forkParentSessionId: SOURCE,
+          forkTargetMessageId: agyStepEntryId(SOURCE, 2),
+        },
+        {
+          sessionId: FORK2,
+          forkParentSessionId: FORK,
+          forkTargetMessageId: agyStepEntryId(FORK, 3),
+        },
+      ];
+
+      const agyReader = new AgySessionReader({
+        dataDir,
+        uploadsDir,
+        projectPath: "/w",
+        getForkLineage: () => forkLineage,
+      });
+
+      const loaded = await agyReader.getSession(FORK2, projectId);
+      if (!loaded) throw new Error("session expected");
+      const userMessages = loaded.precomputedPiMessages?.messages.filter(
+        (message) => message.type === "user",
+      );
+      const firstText = (
+        userMessages?.[0]?.message?.content as Array<{ text?: string }>
+      )?.[0]?.text;
+      const secondText = (
+        userMessages?.[1]?.message?.content as Array<{ text?: string }>
+      )?.[0]?.text;
+
+      // Ancestor uploads are restored to SOURCE.
+      expect(firstText).toContain(
+        `${uploadsDir}/${projectId}/${SOURCE}/${fileA}`,
+      );
+      expect(firstText).toContain(
+        `${uploadsDir}/${projectId}/${SOURCE}/${fileB}`,
+      );
+      expect(firstText).toContain(
+        `/api/projects/${projectId}/sessions/${SOURCE}/upload/${encodeURIComponent(fileA)}`,
+      );
+      // Files uploaded directly on FORK2 stay under FORK2; deleted file stays untouched.
+      expect(secondText).toContain(
+        `${uploadsDir}/${projectId}/${FORK2}/${fileInFork2}`,
+      );
+      expect(secondText).toContain(
+        `${uploadsDir}/${projectId}/${FORK2}/${deletedFile}`,
+      );
+
+      // Because step 0 text now matches across SOURCE/FORK/FORK2, copied step 0
+      // is collapsed into the canonical SOURCE root instead of diverging.
+      const branchIds = loaded.branchState?.branches.map((branch) => branch.id);
+      expect(branchIds).toContain(agyStepEntryId(SOURCE, 0));
+      expect(branchIds).not.toContain(agyStepEntryId(FORK, 0));
+      expect(branchIds).not.toContain(agyStepEntryId(FORK2, 0));
+
+      // Even without recorded fork lineage (e.g. forked directly in agy CLI),
+      // sibling-session fallback within the same project still recovers files.
+      const unlinkedReader = new AgySessionReader({
+        dataDir,
+        uploadsDir,
+        projectPath: "/w",
+        getForkLineage: () => [],
+      });
+      const unlinkedLoaded = await unlinkedReader.getSession(FORK2, projectId);
+      const unlinkedFirstText = (
+        unlinkedLoaded?.precomputedPiMessages?.messages.find(
+          (message) => message.type === "user",
+        )?.message?.content as Array<{ text?: string }>
+      )?.[0]?.text;
+      expect(unlinkedFirstText).toContain(
+        `${uploadsDir}/${projectId}/${SOURCE}/${fileA}`,
+      );
+      expect(unlinkedFirstText).toContain(
+        `${uploadsDir}/${projectId}/${SOURCE}/${fileB}`,
+      );
+    } finally {
+      await rm(uploadsRoot, { recursive: true, force: true });
+    }
+  });
 });

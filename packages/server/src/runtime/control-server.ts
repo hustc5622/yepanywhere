@@ -124,6 +124,15 @@ export function createRuntimeControlApp(
       await controller.warmCursorAuth({ cwd: body.cwd, model: body.model });
     return c.json({ ok: true });
   });
+  app.post("/agy/warm", async (c) => {
+    const body = await c.req.json<{ cwd?: string }>();
+    if (body.cwd) await controller.warmAgy?.({ cwd: body.cwd });
+    return c.json({ ok: true });
+  });
+  app.post("/agy/warm/close", async (c) => {
+    await controller.closeAgyWarm?.();
+    return c.json({ ok: true });
+  });
   app.get("/processes", async (c) =>
     c.json({ processes: await controller.listProcesses() }),
   );

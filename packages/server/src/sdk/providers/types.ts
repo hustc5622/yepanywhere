@@ -185,9 +185,12 @@ export interface AgentSession {
   setModel?: (model?: string) => Promise<void>;
   /**
    * Change the provider-native permission/session mode without restarting.
-   * Providers that do not expose a native mode API may omit this.
+   * Providers that do not expose a native mode API may omit this. May return
+   * the effective mode when the provider had to fall back (e.g. `auto` -> `default`).
    */
-  setPermissionMode?: (mode: PermissionMode) => Promise<void>;
+  setPermissionMode?:
+    | ((mode: PermissionMode) => Promise<PermissionMode>)
+    | ((mode: PermissionMode) => Promise<void>);
   /**
    * Trigger a provider-native context compaction for this session
    * (e.g. Pi `compact`). Providers without a compact capability

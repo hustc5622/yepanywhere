@@ -7,6 +7,7 @@
 
 import type {
   AgentMapping,
+  AgySwarmSnapshotResponse,
   CodexBranchState,
   SessionBranchState,
   SubagentDescriptor,
@@ -195,6 +196,15 @@ export interface ISessionReader {
     rootSessionId: string,
     options?: { includeInheritedContext?: boolean },
   ): ReturnType<ISessionReader["getAgentSession"]>;
+
+  /**
+   * Read the native Swarm board / member snapshot for a session, when
+   * supported by the provider (`agy`).
+   */
+  getSwarmSnapshot?(
+    sessionId: string,
+    options?: { sinceSeq?: number; limit?: number },
+  ): Promise<AgySwarmSnapshotResponse | null>;
 
   /**
    * Get the file path for a session by ID.

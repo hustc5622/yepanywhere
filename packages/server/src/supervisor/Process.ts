@@ -182,7 +182,9 @@ export interface ProcessConstructorOptions extends ProcessOptions {
   /** Function to change model mid-session (SDK 0.2.7+) */
   setModelFn?: (model?: string) => Promise<void>;
   /** Function to change the provider-native permission/session mode */
-  setPermissionModeFn?: (mode: PermissionMode) => Promise<void>;
+  setPermissionModeFn?:
+    | ((mode: PermissionMode) => Promise<PermissionMode>)
+    | ((mode: PermissionMode) => Promise<void>);
   /** Function to trigger a provider-native context compaction mid-session */
   compactFn?: (options?: CompactOptions) => Promise<void>;
   /** Function to change the provider-native reasoning effort mid-session */
@@ -217,8 +219,8 @@ export class Process {
   readonly startedAt: Date;
   readonly provider: ProviderName;
   readonly model: string | undefined;
-  /** Exact provider reasoning effort requested when the process started. */
-  readonly requestedReasoningEffort: string | undefined;
+  /** Exact provider reasoning effort requested when the process started or updated mid-session. */
+  private _requestedReasoningEffort: string | undefined;
   /** SSH host for remote execution (undefined = local) */
   readonly executor: string | undefined;
   private readonly startupStartedAtMs: number;
@@ -229,6 +231,7 @@ export class Process {
   private legacyQueue: UserMessage[] = [];
   private messageQueue: MessageQueue | null;
   private abortFn: (() => void) | null;
+  private _aborted = false;
   private _state: ProcessState = { type: "in-turn" };
   private _retryStatus: SessionRetryStatus | undefined;
   private listeners: Set<Listener> = new Set();
@@ -309,7 +312,10 @@ export class Process {
     | null;
 
   /** Function to change the provider-native permission/session mode */
-  private setPermissionModeFn: ((mode: PermissionMode) => Promise<void>) | null;
+  private setPermissionModeFn:
+    | ((mode: PermissionMode) => Promise<PermissionMode>)
+    | ((mode: PermissionMode) => Promise<void>)
+    | null;
 
   /** Function returning structured live context-window breakdown (SDK 0.2.7+) */
   private getContextUsageFn:
@@ -388,7 +394,7 @@ export class Process {
     this._permissions = options.permissions;
     this.provider = options.provider;
     this.model = options.model;
-    this.requestedReasoningEffort = options.reasoningEffort;
+    this._requestedReasoningEffort = options.reasoningEffort;
     this.executor = options.executor;
     this._thinking = options.thinking;
     this._effort = options.effort;
@@ -463,10 +469,23 @@ export class Process {
     return this._resolvedModel ?? this.model;
   }
 
+  get requestedReasoningEffort(): string | undefined {
+    return this._requestedReasoningEffort;
+  }
+
+  /**
+   * Provider-native reasoning effort currently active on this process (resolved
+   * from init/mid-session change, or the launch-time override). Excludes
+   * Claude's `_effort` so launch-setting comparisons stay provider-scoped.
+   */
+  get currentReasoningEffort(): string | undefined {
+    return this._resolvedReasoningEffort ?? this._requestedReasoningEffort;
+  }
+
   get resolvedReasoningEffort(): string | undefined {
     return (
       this._resolvedReasoningEffort ??
-      this.requestedReasoningEffort ??
+      this._requestedReasoningEffort ??
       this._effort
     );
   }
@@ -794,6 +813,7 @@ export class Process {
       "Changing provider reasoning effort",
     );
     await this.setReasoningEffortFn(effort);
+    this._requestedReasoningEffort = effort;
     this._resolvedReasoningEffort = effort;
     return true;
   }
@@ -986,8 +1006,8 @@ export class Process {
    * Providers without a native mode API keep the existing Yep-only behavior.
    */
   async syncPermissionMode(mode: PermissionMode): Promise<void> {
-    await this.setPermissionModeFn?.(mode);
-    this.setPermissionMode(mode);
+    const resolved = await this.setPermissionModeFn?.(mode);
+    this.setPermissionMode(typeof resolved === "string" ? resolved : mode);
   }
 
   /**
@@ -1105,22 +1125,65 @@ export class Process {
     });
   }
 
-  private getProviderInitializationError(): Error | null {
+  private getLatestProviderError(
+    fallbackMessage: string,
+    options?: { currentTurnOnly?: boolean },
+  ): Error | null {
     const history = this.getMessageHistory();
     let providerError: SDKMessage | undefined;
+    let seenResultBoundary = false;
+    let seenTurnActivity = false;
     for (let index = history.length - 1; index >= 0; index -= 1) {
       const message = history[index];
-      if (message?.type === "error") {
+      if (!message) continue;
+      const rec = message as Record<string, unknown>;
+      if (options?.currentTurnOnly) {
+        if (
+          message.type === "result" ||
+          (message.type === "system" && rec.subtype === "turn_complete")
+        ) {
+          if (
+            rec.turnStatus === "completed" ||
+            rec.subtype === "success" ||
+            seenResultBoundary ||
+            seenTurnActivity
+          ) {
+            break;
+          }
+          seenResultBoundary = true;
+          continue;
+        }
+        if (seenResultBoundary && message.type === "user") {
+          break;
+        }
+      }
+      if (message.type === "error") {
+        if (rec.willRetry === true) continue;
         providerError = message;
         break;
+      }
+      if (options?.currentTurnOnly) {
+        seenTurnActivity = true;
       }
     }
     if (!providerError) return null;
     const detail =
       typeof providerError.error === "string"
         ? providerError.error
-        : "Provider failed before returning a session ID";
+        : fallbackMessage;
     return new Error(detail);
+  }
+
+  private getProviderInitializationError(): Error | null {
+    return this.getLatestProviderError(
+      "Provider failed before returning a session ID",
+    );
+  }
+
+  private getProviderExitError(): Error | null {
+    return this.getLatestProviderError("Codex provider exited", {
+      currentTurnOnly: true,
+    });
   }
 
   private rejectSessionIdWaiters(error: Error): void {
@@ -2085,6 +2148,7 @@ export class Process {
   }
 
   async abort(): Promise<void> {
+    this._aborted = true;
     this.clearIdleTimer();
     this.stopBucketSwapTimer();
     this.closeMessageQueue("process_aborted");
@@ -2159,6 +2223,10 @@ export class Process {
               new Error("Provider ended before returning a session ID"),
             );
           }
+          if (this._aborted && this.deferredQueue.length === 0) {
+            this.markTerminated("Process aborted");
+            break;
+          }
           // Codex's resident iterator only ends when its transport is closed.
           // Retain blocked drafts for recovery, but remove empty dead processes
           // so a retry can resume the session instead of entering a closed queue.
@@ -2167,7 +2235,7 @@ export class Process {
             this.messageQueue &&
             this.deferredQueue.length === 0
           ) {
-            const error = this.getProviderInitializationError();
+            const error = this.getProviderExitError();
             this.markTerminated(
               error?.message ?? "Codex provider exited",
               error ?? undefined,
@@ -2321,6 +2389,13 @@ export class Process {
           if (typeof message.serviceTier === "string" && message.serviceTier) {
             this._serviceTier = message.serviceTier;
           }
+          if (
+            typeof message.permissionMode === "string" &&
+            message.permissionMode &&
+            message.permissionMode !== this._permissionMode
+          ) {
+            this.setPermissionMode(message.permissionMode as PermissionMode);
+          }
 
           log.info(
             {
@@ -2372,6 +2447,16 @@ export class Process {
         // See shouldEmitMessage() for why we never filter messages
         if (shouldEmitMessage(message)) {
           this.emit({ type: "message", message });
+        }
+
+        if (
+          message.type === "system" &&
+          message.subtype === "mode_change" &&
+          typeof message.permissionMode === "string" &&
+          message.permissionMode &&
+          message.permissionMode !== this._permissionMode
+        ) {
+          this.setPermissionMode(message.permissionMode as PermissionMode);
         }
 
         if (

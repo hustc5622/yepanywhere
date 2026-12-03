@@ -29,6 +29,61 @@ const MUTATING_FILE_TOOLS = new Set([
   "write",
   "applypatch",
 ]);
+const AGY_SWARM_BOARD_TOOLS = new Set([
+  "read_board",
+  "post_message",
+  "swarm_wait",
+]);
+const AGY_SWARM_ACTIONS = new Set([
+  "add",
+  "title",
+  "status",
+  "model",
+  "kill",
+  "channel",
+]);
+const AGY_AUXILIARY_MEMBER_RE = /^(?:narrator|monitor)(?:-\d+)?$/i;
+
+export interface ToolSwarmInfo {
+  title?: string;
+  memberName?: string;
+  killedMemberName?: string;
+}
+
+export function extractToolSwarmInfo(
+  toolName: string,
+  input: unknown,
+): ToolSwarmInfo | null {
+  const normalized = toolName.trim();
+  if (AGY_SWARM_BOARD_TOOLS.has(normalized)) {
+    return {};
+  }
+  if (normalized !== "swarm") return null;
+  if (!isRecord(input)) return null;
+  const action = typeof input.action === "string" ? input.action.trim() : "";
+  if (!AGY_SWARM_ACTIONS.has(action)) return null;
+
+  if (action === "title") {
+    const title =
+      typeof input.title === "string" && input.title.trim()
+        ? input.title.trim().slice(0, 512)
+        : undefined;
+    return { ...(title ? { title } : {}) };
+  }
+  if (action === "add") {
+    const rawName =
+      typeof input.name === "string" ? input.name.trim().slice(0, 128) : "";
+    const memberName =
+      rawName && !AGY_AUXILIARY_MEMBER_RE.test(rawName) ? rawName : undefined;
+    return { ...(memberName ? { memberName } : {}) };
+  }
+  if (action === "kill") {
+    const rawName =
+      typeof input.name === "string" ? input.name.trim().slice(0, 128) : "";
+    return rawName ? { killedMemberName: rawName } : {};
+  }
+  return {};
+}
 const CHECK_COMMAND_RE =
   /\b((pnpm|npm|yarn|bun)\s+(--filter\s+\S+\s+)?(run\s+)?(lint|typecheck|test(?::e2e)?|build)\b|tsc\b|vitest\b|playwright\s+test\b|biome\s+check\b)/i;
 const KNOWN_CODEX_THREAD_ITEM_TYPES = new Set<string>(CODEX_THREAD_ITEM_TYPES);
@@ -163,6 +218,70 @@ export function buildSessionDisplayProjection(
   let currentTurn: TurnBuilder | null = null;
   let preambleTurn: TurnBuilder | null = null;
   let pendingTools: ToolProjectionItem[] = [];
+  const swarmSegmentId = `dsw2.${Buffer.from(JSON.stringify([params.sessionId])).toString("base64url")}`;
+  let swarmPlacement: {
+    turn: TurnBuilder;
+    title?: string;
+    memberNames: string[];
+    activeMembers: Set<string>;
+    version: number;
+    timestamp?: string;
+  } | null = null;
+
+  const upsertSessionSwarmSegment = (
+    turn: TurnBuilder,
+    info: ToolSwarmInfo,
+    timestamp?: string,
+  ): void => {
+    if (!swarmPlacement) {
+      swarmPlacement = {
+        turn,
+        memberNames: [],
+        activeMembers: new Set(),
+        version: 0,
+        timestamp,
+      };
+    }
+    swarmPlacement.version += 1;
+    if (info.title) swarmPlacement.title = info.title;
+    if (info.memberName) {
+      if (!swarmPlacement.memberNames.includes(info.memberName)) {
+        if (swarmPlacement.memberNames.length < 64) {
+          swarmPlacement.memberNames.push(info.memberName);
+        }
+      }
+      swarmPlacement.activeMembers.add(info.memberName);
+    }
+    if (info.killedMemberName) {
+      swarmPlacement.activeMembers.delete(info.killedMemberName);
+    }
+    if (timestamp) swarmPlacement.timestamp = timestamp;
+
+    const segment: SessionDisplaySegment = {
+      type: "swarm",
+      id: swarmSegmentId,
+      ...(swarmPlacement.title ? { title: swarmPlacement.title } : {}),
+      ...(swarmPlacement.memberNames.length > 0
+        ? { memberNames: [...swarmPlacement.memberNames] }
+        : {}),
+      ...(swarmPlacement.memberNames.length > 0
+        ? { active: swarmPlacement.activeMembers.size > 0 }
+        : {}),
+      version: swarmPlacement.version,
+      ...(swarmPlacement.timestamp
+        ? { timestamp: swarmPlacement.timestamp }
+        : {}),
+    };
+    const hostTurn = swarmPlacement.turn;
+    const existingIdx = hostTurn.segments.findIndex(
+      (s) => s.type === "swarm" && s.id === swarmSegmentId,
+    );
+    if (existingIdx >= 0) {
+      hostTurn.segments[existingIdx] = segment;
+    } else {
+      hostTurn.segments.push(segment);
+    }
+  };
 
   const ensurePreambleTurn = (): TurnBuilder => {
     if (preambleTurn) return preambleTurn;
@@ -194,11 +313,34 @@ export function buildSessionDisplayProjection(
     let failedCount = 0;
     const toolNames: string[] = [];
     const seenNames = new Set<string>();
+    const groupArtifacts: Array<{
+      info: ToolArtifactInfo;
+      timestamp?: string;
+    }> = [];
+    const groupSwarmEvents: Array<{
+      info: ToolSwarmInfo;
+      timestamp?: string;
+    }> = [];
 
     for (const tool of pendingTools) {
       if (tool.status === "failed") failedCount += 1;
+      if (tool.status !== "failed") {
+        const swarmInfo = extractToolSwarmInfo(tool.name, tool.input);
+        if (swarmInfo) {
+          groupSwarmEvents.push({ info: swarmInfo, timestamp: tool.timestamp });
+        }
+      }
       if (isMutatingFileTool(tool.name)) {
         for (const path of extractToolPaths(tool.input)) changedFiles.add(path);
+        if (tool.status !== "failed") {
+          const artifact = extractToolArtifactInfo(tool.input);
+          if (artifact) {
+            groupArtifacts.push({
+              info: artifact,
+              timestamp: tool.timestamp,
+            });
+          }
+        }
       }
       if (isCheckTool(tool.input)) checkCount += 1;
       if (
@@ -231,6 +373,12 @@ export function buildSessionDisplayProjection(
       toolRows: pendingTools.map((tool) => tool.sourceIds),
       toolUseIds,
     });
+    for (const { info, timestamp: artifactTimestamp } of groupArtifacts) {
+      upsertTurnArtifactSegment(turn, info, artifactTimestamp);
+    }
+    for (const { info, timestamp: swarmTimestamp } of groupSwarmEvents) {
+      upsertSessionSwarmSegment(turn, info, swarmTimestamp);
+    }
     pendingTools = [];
   };
 
@@ -1356,6 +1504,158 @@ function boundedText(
 ): string {
   if (value.length <= maxLength) return value;
   return `${value.slice(0, Math.max(0, maxLength - 1))}…`;
+}
+
+export interface ToolArtifactInfo {
+  filePath: string;
+  title?: string;
+  summary?: string;
+  updated?: true;
+  requestFeedback?: boolean;
+}
+
+function extractRawArtifactHeading(content: string): string | undefined {
+  let fence: { char: "`" | "~"; length: number } | null = null;
+  for (const rawLine of content.split(/\r?\n/u)) {
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})/u.exec(rawLine);
+    if (fenceMatch?.[1]) {
+      const char = fenceMatch[1][0] as "`" | "~";
+      const length = fenceMatch[1].length;
+      if (!fence) {
+        fence = { char, length };
+        continue;
+      }
+      if (
+        fence.char === char &&
+        length >= fence.length &&
+        rawLine.trim() === fenceMatch[1]
+      ) {
+        fence = null;
+        continue;
+      }
+    }
+    if (fence) continue;
+    const match = /^ {0,3}#\s+(.+?)\s*#*$/u.exec(rawLine);
+    if (!match?.[1]) continue;
+    const cleaned = match[1]
+      .replace(/\[([^\]]+)\]\([^)]+\)/gu, "$1")
+      .replace(/\*\*([^*]+)\*\*/gu, "$1")
+      .trim();
+    if (cleaned) return boundedText(cleaned, 512);
+  }
+  return undefined;
+}
+
+export function extractToolArtifactInfo(
+  input: unknown,
+): ToolArtifactInfo | null {
+  if (!isRecord(input)) return null;
+
+  const filePath = firstString(
+    input.file_path,
+    input.filePath,
+    input.Path,
+    input.TargetFile,
+    input.AbsolutePath,
+    input.path,
+  )?.trim();
+  if (!filePath || filePath.length > 4_096) return null;
+
+  const normalized = isRecord(input.artifact) ? input.artifact : undefined;
+  if (normalized?.userFacing === true) {
+    const title = firstString(normalized.title);
+    const summary = firstString(normalized.summary);
+    return {
+      filePath,
+      ...(title ? { title: boundedText(title.trim(), 512) } : {}),
+      ...(summary
+        ? {
+            summary: boundedText(
+              summary.trim(),
+              SESSION_DISPLAY_MAX_NOTICE_LENGTH,
+            ),
+          }
+        : {}),
+      ...(normalized.updated === true ? { updated: true } : {}),
+      ...(typeof normalized.requestFeedback === "boolean"
+        ? { requestFeedback: normalized.requestFeedback }
+        : {}),
+    };
+  }
+
+  let rawMeta: unknown = input.ArtifactMetadata;
+  if (typeof rawMeta === "string") {
+    try {
+      rawMeta = JSON.parse(rawMeta);
+    } catch {
+      return null;
+    }
+  }
+  if (!isRecord(rawMeta) || rawMeta.UserFacing !== true) return null;
+
+  const content = firstString(input.content, input.Content, input.CodeContent);
+  const title = content ? extractRawArtifactHeading(content) : undefined;
+  const summary = firstString(rawMeta.Summary);
+  const updated =
+    input.Append === true ||
+    input.Append === "true" ||
+    input.old_string !== undefined ||
+    input.Target !== undefined ||
+    input.TargetContent !== undefined;
+
+  return {
+    filePath,
+    ...(title ? { title } : {}),
+    ...(summary
+      ? {
+          summary: boundedText(
+            summary.trim(),
+            SESSION_DISPLAY_MAX_NOTICE_LENGTH,
+          ),
+        }
+      : {}),
+    ...(updated ? { updated: true } : {}),
+    ...(typeof rawMeta.RequestFeedback === "boolean"
+      ? { requestFeedback: rawMeta.RequestFeedback }
+      : {}),
+  };
+}
+
+function upsertTurnArtifactSegment(
+  turn: TurnBuilder,
+  info: ToolArtifactInfo,
+  timestamp?: string,
+): void {
+  const id = `da2.${Buffer.from(JSON.stringify([turn.id, info.filePath])).toString("base64url")}`;
+  const existingIndex = turn.segments.findIndex(
+    (segment) => segment.type === "artifact" && segment.id === id,
+  );
+  const previous =
+    existingIndex >= 0 && turn.segments[existingIndex]?.type === "artifact"
+      ? turn.segments[existingIndex]
+      : undefined;
+  const title = info.title ?? previous?.title;
+  const summary = info.summary ?? previous?.summary;
+  const updated = previous ? previous.updated : info.updated;
+  const requestFeedback = info.requestFeedback ?? previous?.requestFeedback;
+  const effectiveTimestamp = timestamp ?? previous?.timestamp;
+
+  const next: SessionDisplaySegment = {
+    type: "artifact",
+    id,
+    filePath: info.filePath,
+    ...(title ? { title } : {}),
+    ...(summary ? { summary } : {}),
+    ...(updated ? { updated: true } : {}),
+    ...(requestFeedback !== undefined ? { requestFeedback } : {}),
+    ...(effectiveTimestamp ? { timestamp: effectiveTimestamp } : {}),
+  };
+
+  if (existingIndex >= 0) {
+    turn.segments[existingIndex] = next;
+  } else {
+    turn.segments.push(next);
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

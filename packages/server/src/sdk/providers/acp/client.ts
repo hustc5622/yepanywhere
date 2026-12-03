@@ -131,6 +131,7 @@ export class ACPClient {
   private onElicitationRequest: ElicitationRequestCallback | null = null;
   private onRawMessage: ((message: Record<string, unknown>) => void) | null =
     null;
+  private rawMessageObserverAttached = false;
   private onExit:
     | ((code: number | null, signal: NodeJS.Signals | null) => void)
     | null = null;
@@ -153,13 +154,53 @@ export class ACPClient {
   /**
    * Observe every JSON-RPC frame the agent writes, before the SDK validates
    * it. The SDK's schemas drop vendor fields (agy's `tool_call.name`), so a
-   * provider that needs them records them here. Must be set before connect().
+   * provider that needs them records them here. May be set before or after
+   * connect() (e.g. when claiming a warm pre-connected client).
    * Frames reach this observer before the SDK dispatches them.
    */
   setRawMessageObserver(
     observer: (message: Record<string, unknown>) => void,
   ): void {
     this.onRawMessage = observer;
+    this.attachRawMessageObserver();
+  }
+
+  private attachRawMessageObserver(): void {
+    if (
+      this.rawMessageObserverAttached ||
+      !this.onRawMessage ||
+      !this.process?.stdout
+    ) {
+      return;
+    }
+    this.rawMessageObserverAttached = true;
+    let pending = "";
+    // A passive extra 'data' listener sees the same chunks the web stream
+    // below consumes; it never pauses or reads the stream itself.
+    this.process.stdout.on("data", (chunk: Buffer) => {
+      pending += chunk.toString("utf8");
+      let newline = pending.indexOf("\n");
+      while (newline >= 0) {
+        const line = pending.slice(0, newline).trim();
+        pending = pending.slice(newline + 1);
+        newline = pending.indexOf("\n");
+        if (!line) continue;
+        const observe = this.onRawMessage;
+        if (!observe) continue;
+        try {
+          const message = JSON.parse(line) as unknown;
+          if (
+            message &&
+            typeof message === "object" &&
+            !Array.isArray(message)
+          ) {
+            observe(message as Record<string, unknown>);
+          }
+        } catch {
+          // Not a JSON-RPC frame; the SDK reports protocol errors.
+        }
+      }
+    });
   }
 
   /**
@@ -237,34 +278,8 @@ export class ACPClient {
       throw new Error("Failed to get stdin/stdout from spawned ACP process");
     }
 
-    if (this.onRawMessage) {
-      const observe = this.onRawMessage;
-      let pending = "";
-      // A passive extra 'data' listener sees the same chunks the web stream
-      // below consumes; it never pauses or reads the stream itself.
-      this.process.stdout.on("data", (chunk: Buffer) => {
-        pending += chunk.toString("utf8");
-        let newline = pending.indexOf("\n");
-        while (newline >= 0) {
-          const line = pending.slice(0, newline).trim();
-          pending = pending.slice(newline + 1);
-          newline = pending.indexOf("\n");
-          if (!line) continue;
-          try {
-            const message = JSON.parse(line) as unknown;
-            if (
-              message &&
-              typeof message === "object" &&
-              !Array.isArray(message)
-            ) {
-              observe(message as Record<string, unknown>);
-            }
-          } catch {
-            // Not a JSON-RPC frame; the SDK reports protocol errors.
-          }
-        }
-      });
-    }
+    this.rawMessageObserverAttached = false;
+    this.attachRawMessageObserver();
 
     // Create the NDJSON stream for ACP protocol
     const stream = ndJsonStream(
@@ -299,6 +314,22 @@ export class ACPClient {
       },
       sessionUpdate: async (params: SessionNotification) => {
         this.log.trace({ update: params }, "ACP session update");
+        const update = params.update;
+        if (
+          update.sessionUpdate === "current_mode_update" &&
+          typeof update.currentModeId === "string"
+        ) {
+          const existing = this.sessionModes.get(params.sessionId);
+          this.sessionModes.set(params.sessionId, {
+            currentModeId: update.currentModeId,
+            availableModes: existing?.availableModes ?? [],
+          });
+        } else if (
+          update.sessionUpdate === "config_option_update" &&
+          Array.isArray(update.configOptions)
+        ) {
+          this.sessionConfigOptions.set(params.sessionId, update.configOptions);
+        }
         this.onSessionUpdate?.(params);
       },
       unstable_createElicitation: async (
@@ -543,6 +574,13 @@ export class ACPClient {
 
     this.log.debug({ sessionId, modeId }, "Setting ACP session mode");
     await this.connection.setSessionMode({ sessionId, modeId });
+    const existing = this.sessionModes.get(sessionId);
+    if (existing) {
+      this.sessionModes.set(sessionId, {
+        ...existing,
+        currentModeId: modeId,
+      });
+    }
   }
 
   /**
@@ -648,6 +686,7 @@ export class ACPClient {
     this.onElicitationRequest = null;
     this.onExtensionRequest = null;
     this.onRawMessage = null;
+    this.rawMessageObserverAttached = false;
     this.onExit = null;
   }
 }

@@ -115,6 +115,9 @@ const AGY_SIDE_FORBIDDEN_TOOLS: ReadonlySet<string> = new Set([
   "schedule",
   "manage_task",
   "run_workflow",
+  "swarm",
+  "post_message",
+  "read_board",
   "swarm_manage",
   "swarm_post_message",
   "swarm_read_board",
@@ -588,8 +591,7 @@ function permissionOutcome(
   allow: boolean,
 ): RequestPermissionResponse {
   const option = allow
-    ? (request.options.find((entry) => entry.kind === "allow_once") ??
-      request.options.find((entry) => entry.kind === "allow_always"))
+    ? request.options.find((entry) => entry.kind === "allow_once")
     : request.options.find(
         (entry) =>
           entry.kind === "reject_once" || entry.kind === "reject_always",
@@ -684,6 +686,11 @@ export async function createAgySideConversation(
     if (sideId) void client.cancel(sideId).catch(() => undefined);
   };
 
+  const isKnownAgySideTool = (name: string): boolean =>
+    AGY_SIDE_READ_ONLY_TOOLS.has(name) ||
+    AGY_SIDE_MUTATING_TOOLS.has(name) ||
+    AGY_SIDE_FORBIDDEN_TOOLS.has(name);
+
   const onTool = (update: Record<string, unknown>) => {
     const toolCallId =
       typeof update.toolCallId === "string" ? update.toolCallId : undefined;
@@ -691,18 +698,29 @@ export async function createAgySideConversation(
     const raw = agyToolRawInput(update);
     let entry = tools.get(toolCallId);
     const isNew = !entry;
+    let nativeChanged = false;
     if (!entry) {
       const native = agyNativeToolName(update, names);
       const message = current ?? startMessage();
       entry = { native, messageId: message.id, inputKey: "", raw };
       tools.set(toolCallId, entry);
-      if (AGY_SIDE_FORBIDDEN_TOOLS.has(native)) {
-        turn.declined.add(toolLabel(native, raw));
-        stopTurn();
+    } else if (names.has(toolCallId) || !isKnownAgySideTool(entry.native)) {
+      const nextNative = agyNativeToolName(update, names);
+      if (nextNative !== entry.native) {
+        entry.native = nextNative;
+        nativeChanged = true;
       }
     }
+    if (AGY_SIDE_FORBIDDEN_TOOLS.has(entry.native)) {
+      turn.declined.add(toolLabel(entry.native, raw ?? entry.raw));
+      stopTurn();
+    }
     const inputKey = raw === undefined ? "" : JSON.stringify(raw);
-    if (isNew || (raw !== undefined && inputKey !== entry.inputKey)) {
+    if (
+      isNew ||
+      nativeChanged ||
+      (raw !== undefined && inputKey !== entry.inputKey)
+    ) {
       entry.inputKey = inputKey;
       if (raw !== undefined) entry.raw = raw;
       const message = messages.get(entry.messageId);
@@ -742,7 +760,8 @@ export async function createAgySideConversation(
       // changes state completed without Yep's approval.
       if (
         !failed &&
-        AGY_SIDE_MUTATING_TOOLS.has(entry.native) &&
+        (AGY_SIDE_MUTATING_TOOLS.has(entry.native) ||
+          AGY_SIDE_FORBIDDEN_TOOLS.has(entry.native)) &&
         !approved.has(toolCallId) &&
         !allowAgySideTool(entry.native, entry.raw)
       ) {

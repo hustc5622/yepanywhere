@@ -673,4 +673,309 @@ describe("SessionDisplayReducer process folding", () => {
       message: "check pools (shell, success)",
     });
   });
+
+  it("keeps user-facing artifacts outside the process fold and drops failed writes", () => {
+    const model = new SessionDisplayReducer(view, "agy", {
+      foldSettled: true,
+    });
+    model.restore([
+      {
+        uuid: "agy-s1-step-1",
+        type: "user",
+        timestamp: at(1),
+        message: { role: "user", content: "出一份量化对比报告" },
+      },
+      {
+        uuid: "agy-s1-step-2",
+        type: "assistant",
+        timestamp: at(5),
+        message: {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "Scanning local benchmarks" },
+            { type: "text", text: "已完成盘点，接下来输出完整报告。" },
+            {
+              type: "tool_use",
+              id: "call_1",
+              name: "Write",
+              input: {
+                file_path: "/tmp/brain/s1/report.md",
+                content: "# 量化技术对比报告\n\n正文",
+                artifact: {
+                  userFacing: true,
+                  title: "量化技术对比报告",
+                  summary: "初稿摘要",
+                  requestFeedback: false,
+                },
+              },
+            },
+            {
+              type: "tool_use",
+              id: "call_2",
+              name: "Edit",
+              input: {
+                file_path: "/tmp/brain/s1/report.md",
+                old_string: "正文",
+                new_string: "修订正文",
+                artifact: {
+                  userFacing: true,
+                  summary: "完整技术报告摘要",
+                  updated: true,
+                  requestFeedback: false,
+                },
+              },
+            },
+            {
+              type: "tool_use",
+              id: "call_failed",
+              name: "Write",
+              input: {
+                file_path: "/tmp/brain/s1/broken.md",
+                content: "# 失败报告",
+                artifact: {
+                  userFacing: true,
+                  title: "失败报告",
+                  summary: "不应保留",
+                },
+              },
+            },
+          ],
+        },
+      },
+      {
+        uuid: "agy-s1-step-3",
+        type: "user",
+        timestamp: at(15),
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "call_1",
+              content: "Created file.",
+            },
+            {
+              type: "tool_result",
+              tool_use_id: "call_2",
+              content: "Edited file.",
+            },
+            {
+              type: "tool_result",
+              tool_use_id: "call_failed",
+              content: "Permission denied",
+              is_error: true,
+            },
+          ],
+        },
+      },
+      {
+        uuid: "agy-s1-step-4",
+        type: "assistant",
+        timestamp: at(25),
+        codexMessagePhase: "final_answer",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "thinking",
+              thinking:
+                "Artifact generation requires referencing the report directly",
+            },
+            {
+              type: "text",
+              text: "完整报告已生成，请确认后续事项。",
+            },
+          ],
+        },
+      },
+    ] as Message[]);
+    model.setRuntime("completed");
+
+    const snapshot = SessionDisplaySnapshotSchema.parse(model.snapshot());
+    expect(labels(snapshot.nodes)).toEqual([
+      "question",
+      "process:completed",
+      "artifact",
+      "final:完整报告已生成，请确认后续事项。",
+    ]);
+
+    const artifactNode = snapshot.nodes.find(
+      (node) => node.type === "segment" && node.segment.type === "artifact",
+    );
+    expect(
+      artifactNode?.type === "segment" && artifactNode.segment,
+    ).toMatchObject({
+      type: "artifact",
+      filePath: "/tmp/brain/s1/report.md",
+      title: "量化技术对比报告",
+      summary: "完整技术报告摘要",
+      requestFeedback: false,
+    });
+    expect(
+      artifactNode?.type === "segment" &&
+        artifactNode.segment.type === "artifact" &&
+        artifactNode.segment.updated,
+    ).toBeUndefined();
+
+    const [fold] = processes(snapshot);
+    const members = model.processNodes(fold?.id ?? "") ?? [];
+    expect(labels(members)).toEqual([
+      "thinking",
+      "text:已完成盘点，接下来输出完整报告。",
+      "tool_group",
+      "thinking",
+    ]);
+  });
+
+  it("restores swarm active state when a killed worker name is re-added", () => {
+    const model = new SessionDisplayReducer(view, "agy", {
+      foldSettled: true,
+    });
+    model.restore([
+      {
+        uuid: "u1",
+        type: "user",
+        timestamp: at(0),
+        message: { role: "user", content: "Run swarm" },
+      },
+      {
+        uuid: "a1",
+        type: "assistant",
+        timestamp: at(5),
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "c1",
+              name: "swarm",
+              input: { action: "add", name: "worker-a" },
+            },
+            {
+              type: "tool_use",
+              id: "c2",
+              name: "swarm",
+              input: { action: "kill", name: "worker-a" },
+            },
+            {
+              type: "tool_use",
+              id: "c3",
+              name: "swarm",
+              input: { action: "add", name: "worker-a" },
+            },
+          ],
+        },
+      },
+      {
+        uuid: "r1",
+        type: "user",
+        timestamp: at(10),
+        message: {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "c1", content: "{}" },
+            { type: "tool_result", tool_use_id: "c2", content: "{}" },
+            { type: "tool_result", tool_use_id: "c3", content: "{}" },
+          ],
+        },
+      },
+    ] as Message[]);
+    model.setRuntime("completed");
+    const swarmNode = model
+      .snapshot()
+      .nodes.find((n) => n.type === "segment" && n.segment.type === "swarm");
+    expect(swarmNode?.type === "segment" && swarmNode.segment).toMatchObject({
+      type: "swarm",
+      memberNames: ["worker-a"],
+      active: true,
+    });
+  });
+
+  it("keeps post-answer artifact cards after the answer text instead of hoisting them above", () => {
+    const model = new SessionDisplayReducer(view, "agy", {
+      foldSettled: true,
+    });
+    model.restore([
+      {
+        uuid: "u1",
+        type: "user",
+        timestamp: at(0),
+        message: { role: "user", content: "Summarize and save" },
+      },
+      {
+        uuid: "a1",
+        type: "assistant",
+        timestamp: at(5),
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "r1",
+              name: "Read",
+              input: { file_path: "/tmp/in.txt" },
+            },
+          ],
+        },
+      },
+      {
+        uuid: "res1",
+        type: "user",
+        timestamp: at(10),
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "r1", content: "ok" }],
+        },
+      },
+      {
+        uuid: "a2",
+        type: "assistant",
+        timestamp: at(15),
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "以下是结论正文。" }],
+        },
+      },
+      {
+        uuid: "a3",
+        type: "assistant",
+        timestamp: at(20),
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "w1",
+              name: "Write",
+              input: {
+                file_path: "/tmp/brain/s1/out.md",
+                content: "# Report\n",
+                artifact: {
+                  userFacing: true,
+                  summary: "报告摘要",
+                  requestFeedback: false,
+                },
+              },
+            },
+          ],
+        },
+      },
+      {
+        uuid: "res2",
+        type: "user",
+        timestamp: at(25),
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "w1", content: "ok" }],
+        },
+      },
+    ] as Message[]);
+    model.setRuntime("completed");
+    expect(labels(model.snapshot().nodes)).toEqual([
+      "question",
+      "process:completed",
+      "text:以下是结论正文。",
+      "artifact",
+    ]);
+  });
 });

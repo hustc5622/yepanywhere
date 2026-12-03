@@ -23,6 +23,7 @@ import type {
 } from "../runtime/types.js";
 import { cursorStreamError } from "../sdk/providers/cursor-errors.js";
 import {
+  extractToolArtifactInfo,
   extractToolPaths,
   selectSessionDisplayToolMessages,
 } from "../sessions/display-projection.js";
@@ -445,6 +446,31 @@ function hasToolInvocation(messages: readonly Message[]): boolean {
   });
 }
 
+/**
+ * Whether any tool_result block already carries an error or non-empty body.
+ * Providers like Antigravity emit live `tool_call_update(completed)` with
+ * `content: ""` for `read_file` and persist the real body to disk shortly
+ * after; an empty live result must not shadow the persisted transcript.
+ */
+function hasNonEmptyToolResult(messages: readonly Message[]): boolean {
+  for (const message of messages) {
+    if (message.type !== "user") continue;
+    const content = messageContent(message);
+    if (!Array.isArray(content)) continue;
+    for (const raw of content) {
+      const block = asRecord(raw);
+      if (block?.type !== "tool_result") continue;
+      if (block.is_error === true) return true;
+      const body = block.content;
+      if (typeof body === "string" && body.length > 0) return true;
+      if (Array.isArray(body) && body.length > 0) return true;
+      const record = asRecord(body);
+      if (record && Object.keys(record).length > 0) return true;
+    }
+  }
+  return false;
+}
+
 function displayTextIdentity(message: RecordValue): string {
   if (typeof message.codexCorrelationKey === "string")
     return message.codexCorrelationKey;
@@ -603,6 +629,7 @@ export function compactDisplayMessage(message: RecordValue): RecordValue {
             "pattern",
             "query",
             "description",
+            "prompt",
             "plan",
             "todos",
           ]) {
@@ -613,6 +640,47 @@ export function compactDisplayMessage(message: RecordValue): RecordValue {
               (key === "plan" || key === "todos")
             )
               args[key] = value.slice(0, 100);
+          }
+          if (
+            typeof block.name === "string" &&
+            [
+              "swarm",
+              "post_message",
+              "read_board",
+              "swarm_wait",
+              "agy_send_message",
+              "agy_manage_subagents",
+            ].includes(block.name)
+          ) {
+            for (const key of [
+              "action",
+              "Action",
+              "name",
+              "model",
+              "title",
+              "op",
+              "channel",
+              "text",
+              "recipient",
+              "Recipient",
+              "message",
+              "Message",
+            ]) {
+              const value = input?.[key];
+              if (typeof value === "string") args[key] = value.slice(0, 1_024);
+            }
+            if (
+              typeof input?.since === "number" &&
+              Number.isFinite(input.since)
+            ) {
+              args.since = input.since;
+            }
+          }
+          const artifact = extractToolArtifactInfo(input);
+          if (artifact) {
+            const { filePath, ...metadata } = artifact;
+            args.file_path = filePath;
+            args.artifact = { userFacing: true, ...metadata };
           }
           return {
             type: "tool_use",
@@ -2607,16 +2675,23 @@ export class SessionDisplayService {
       ),
       [locator.rawId],
     );
-    if (
-      !hasToolInvocation(messages) ||
-      !messages.some((m) => m.type === "user")
-    ) {
+    if (!hasToolInvocation(messages) || !hasNonEmptyToolResult(messages)) {
       const persisted = await this.requireSource().detail(
         selection,
         locator.runId,
         locator.rawId,
       );
-      if (persisted.length) messages = persisted;
+      if (
+        persisted.length &&
+        (!hasToolInvocation(messages) ||
+          !messages.some((m) => m.type === "user") ||
+          hasNonEmptyToolResult(persisted))
+      ) {
+        messages = persisted;
+        for (const persistedMsg of persisted) {
+          this.rememberBody(entry, persistedMsg as unknown as RecordValue);
+        }
+      }
     }
     if (!hasToolInvocation(messages))
       throw new Error("Tool invocation is unavailable");
@@ -2669,12 +2744,14 @@ export class SessionDisplayService {
           : {}),
       };
     }
-    await augmentPersistedSessionMessages(messages);
+    // Augmentation mutates nested tool blocks shared with the raw body cache.
+    const augmented = structuredClone(messages);
+    await augmentPersistedSessionMessages(augmented);
     return {
       toolId,
       version: entry.model?.tools.get(toolId)?.step.version ?? 0,
       ...liveOutput,
-      messages,
+      messages: augmented,
     };
   }
 

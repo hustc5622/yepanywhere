@@ -280,11 +280,110 @@ export function agySessionIdFromWatchPath(filePath: string): string | null {
   return match?.[1] ?? null;
 }
 
-const CALL_ID_RE = /call_\d{6,}/g;
+const CALL_ID_FALLBACK_RE = /call_\d{6,}/g;
+const CALL_ID_PREFIXES = ["call_", "toolu_"] as const;
+const CALL_ID_CACHE_LIMIT = 32;
 
-function blobText(value: unknown): string {
-  if (value instanceof Uint8Array) return Buffer.from(value).toString("latin1");
-  return typeof value === "string" ? value : "";
+interface CachedStepCallIds {
+  stamp: string;
+  callIds: Map<number, string[]>;
+}
+
+const stepCallIdCache = new Map<string, CachedStepCallIds>();
+
+function isCallIdByte(byte: number): boolean {
+  return (
+    (byte >= 0x30 && byte <= 0x39) || // 0-9
+    (byte >= 0x41 && byte <= 0x5a) || // A-Z
+    (byte >= 0x61 && byte <= 0x7a) || // a-z
+    byte === 0x5f || // _
+    byte === 0x2d // -
+  );
+}
+
+/**
+ * Extract ACP tool call ids from one protobuf `step_payload`.
+ *
+ * Protobuf length-delimited strings store `<len><ascii>`, which lets us read
+ * non-numeric ids (`call_<alnum>`, `toolu_<alnum>`) to their exact byte length
+ * without swallowing the following protobuf field tag. If a fixture lacks a
+ * length prefix, fall back to the numeric `call_<digits>` pattern.
+ */
+export function extractAgyPayloadCallIds(value: unknown): string[] {
+  const bytes =
+    value instanceof Uint8Array
+      ? Buffer.from(value)
+      : typeof value === "string"
+        ? Buffer.from(value, "latin1")
+        : null;
+  if (!bytes || bytes.length === 0) return [];
+  const text = bytes.toString("latin1");
+  const ids: string[] = [];
+  const add = (id: string) => {
+    if (id && !ids.includes(id)) ids.push(id);
+  };
+  for (const prefix of CALL_ID_PREFIXES) {
+    let from = 0;
+    while (from < text.length) {
+      const at = text.indexOf(prefix, from);
+      if (at < 0) break;
+      if (at > 0) {
+        const declaredLen = bytes[at - 1] ?? 0;
+        const minLen = prefix.length + 4;
+        if (
+          declaredLen >= minLen &&
+          declaredLen <= 96 &&
+          at + declaredLen <= bytes.length
+        ) {
+          let valid = true;
+          for (let i = at; i < at + declaredLen; i++) {
+            if (!isCallIdByte(bytes[i] ?? 0)) {
+              valid = false;
+              break;
+            }
+          }
+          if (valid) {
+            add(text.slice(at, at + declaredLen));
+            from = at + declaredLen;
+            continue;
+          }
+        }
+      }
+      from = at + prefix.length;
+    }
+  }
+  for (const match of text.matchAll(CALL_ID_FALLBACK_RE)) {
+    const candidate = match[0];
+    if (
+      !ids.some(
+        (existing) =>
+          existing === candidate ||
+          (existing.startsWith(candidate) &&
+            existing.length > candidate.length),
+      )
+    ) {
+      add(candidate);
+    }
+  }
+  return ids;
+}
+
+async function callIdDbStamp(
+  conversationDbPath: string,
+): Promise<string | null> {
+  try {
+    const dbStat = await stat(conversationDbPath);
+    let walPart = "0:0";
+    try {
+      const walStat = await stat(`${conversationDbPath}-wal`);
+      walPart = `${walStat.mtimeMs}:${walStat.size}`;
+    } catch {
+      // WAL file may not exist once checkpointed.
+    }
+    return `${dbStat.mtimeMs}:${dbStat.size}:${walPart}`;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -296,6 +395,14 @@ function blobText(value: unknown): string {
 export async function readAgyStepCallIds(
   conversationDbPath: string,
 ): Promise<Map<number, string[]>> {
+  const stamp = await callIdDbStamp(conversationDbPath);
+  if (!stamp) return new Map();
+  const cached = stepCallIdCache.get(conversationDbPath);
+  if (cached && cached.stamp === stamp) {
+    stepCallIdCache.delete(conversationDbPath);
+    stepCallIdCache.set(conversationDbPath, cached);
+    return cached.callIds;
+  }
   const rows = await withSqliteDatabase<Record<string, unknown>[]>(
     conversationDbPath,
     [],
@@ -305,12 +412,14 @@ export async function readAgyStepCallIds(
   for (const row of rows) {
     const idx = asNumber(row.idx);
     if (idx === null) continue;
-    const ids: string[] = [];
-    for (const match of blobText(row.step_payload).matchAll(CALL_ID_RE)) {
-      if (!ids.includes(match[0])) ids.push(match[0]);
-    }
+    const ids = extractAgyPayloadCallIds(row.step_payload);
     if (ids.length > 0) result.set(idx, ids);
   }
+  if (stepCallIdCache.size >= CALL_ID_CACHE_LIMIT) {
+    const oldest = stepCallIdCache.keys().next().value;
+    if (oldest) stepCallIdCache.delete(oldest);
+  }
+  stepCallIdCache.set(conversationDbPath, { stamp, callIds: result });
   return result;
 }
 
@@ -420,6 +529,41 @@ export function isAgyYieldStep(
 }
 
 /**
+ * Whether the tail of a parsed transcript step list has yielded control:
+ * either the final step is `isAgyYieldStep`, or the final tool batch included
+ * `swarm_wait` whose matching `GENERIC` result step completed (`DONE`).
+ */
+export function isAgyTranscriptYielded(
+  steps: readonly AgyTranscriptStep[],
+): boolean {
+  const last = steps.at(-1);
+  if (!last) return false;
+  if (isAgyYieldStep(last)) return true;
+
+  const trailingResults: AgyTranscriptStep[] = [];
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i];
+    if (!step) continue;
+    if (step.type === "GENERIC") {
+      trailingResults.unshift(step);
+      continue;
+    }
+    if (step.type === "PLANNER_RESPONSE") {
+      const waitIdx = step.toolCalls.findIndex(
+        (tc) => tc.name === "swarm_wait",
+      );
+      return (
+        waitIdx >= 0 &&
+        trailingResults.length >= step.toolCalls.length &&
+        trailingResults[waitIdx]?.status === "DONE"
+      );
+    }
+    return false;
+  }
+  return false;
+}
+
+/**
  * Read only the end of an agy transcript. Liveness checks run while agy is
  * working, against transcripts that grow to megabytes.
  */
@@ -440,12 +584,13 @@ export async function readAgyTranscriptTail(
       let text = buffer.toString("utf8");
       // A window that starts mid-line drops its torn first line.
       if (length < size) text = text.slice(text.indexOf("\n") + 1);
-      const last = parseAgyTranscriptSteps(text).at(-1);
+      const parsedSteps = parseAgyTranscriptSteps(text);
+      const last = parsedSteps.at(-1);
       if (last) {
         return {
           stepIndex: last.stepIndex,
           type: last.type,
-          yielded: isAgyYieldStep(last),
+          yielded: isAgyTranscriptYielded(parsedSteps),
         };
       }
       if (length >= size || window >= 64 * 1024 * 1024) return null;
@@ -480,6 +625,57 @@ export interface AgyTranscriptOptions {
    * Summaries skip it: ids only matter for reconciling live tool rows.
    */
   resolveCallIds?: boolean;
+  /**
+   * Include `<SYSTEM_MESSAGE>` assignment briefs and board/agent wake-ups as
+   * input messages. Enabled for subagent and Swarm worker transcripts, which
+   * start from a system-injected assignment rather than `USER_INPUT`.
+   */
+  includeSystemAssignments?: boolean;
+}
+
+export interface AgySystemAssignment {
+  sender?: string;
+  text: string;
+  isSwarmDoorbell?: boolean;
+}
+
+/**
+ * Extract the readable body of an agy `SYSTEM_MESSAGE` step used to brief or
+ * wake a Swarm worker / subagent.
+ */
+export function readAgySystemAssignment(
+  content: string | undefined,
+): AgySystemAssignment | null {
+  if (!content) return null;
+  // Note: agy's preamble contains a literal `<SYSTEM_MESSAGE>` inline
+  // ("The following is a <SYSTEM_MESSAGE> not actually sent by the user..."),
+  // followed by the actual block tag on its own line.
+  const tagMatch =
+    /(?:^|\r?\n)<SYSTEM_MESSAGE>\r?\n([\s\S]*?)\r?\n?<\/SYSTEM_MESSAGE>\s*$/u.exec(
+      content,
+    );
+  const inner = (tagMatch ? (tagMatch[1] ?? "") : content).trim();
+  if (!inner) return null;
+
+  const msgMatch =
+    /^\[Message\]\s+timestamp=\S+\s+sender=(\S+)\s+priority=\S+\s+content=([\s\S]*)$/u.exec(
+      inner,
+    );
+  if (msgMatch) {
+    const sender = msgMatch[1]?.trim();
+    const body = (msgMatch[2] ?? "").trim();
+    if (!body) return null;
+    const isSwarmDoorbell =
+      sender === "system" &&
+      /^\[swarm\]\s+new board message #\d+$/iu.test(body);
+    return {
+      ...(sender ? { sender } : {}),
+      text: body,
+      ...(isSwarmDoorbell ? { isSwarmDoorbell: true } : {}),
+    };
+  }
+
+  return { text: inner };
 }
 
 function usageOf(step: AgyTranscriptStep): PiUsage | undefined {
@@ -589,7 +785,9 @@ export async function buildAgyPiSession(
   const callNames = new Map<string, string>();
   let lastTimestamp = header.createdAtMs || Date.now();
 
-  for (const step of steps) {
+  for (let index = 0; index < steps.length; index++) {
+    const step = steps[index];
+    if (!step) continue;
     const timestampMs = timestampOf(step, lastTimestamp);
     lastTimestamp = timestampMs;
     const entryId = agyStepEntryId(header.sessionId, step.stepIndex);
@@ -675,6 +873,20 @@ export async function buildAgyPiSession(
           ? (step.error ?? step.content ?? "")
           : (step.content ?? "");
         const text = cleanAgyToolOutput(raw);
+        const images: PiImageContent[] = [];
+        if (!failed) {
+          for (const media of step.media) {
+            if (!media.mimeType.startsWith("image/")) continue;
+            const image = await loadImage(media, options.deferMedia === true);
+            if (image) images.push(image);
+          }
+        }
+        const content: Array<PiTextContent | PiImageContent> = [
+          ...(text || images.length === 0
+            ? [{ type: "text" as const, text }]
+            : []),
+          ...images,
+        ];
         // The step's created_at is when the call was issued, not when it
         // ended; the bookkeeping lines carry both ends.
         const timing = readAgyToolTiming(step.content ?? raw);
@@ -683,7 +895,7 @@ export async function buildAgyPiSession(
           role: "toolResult",
           toolCallId: call.id,
           toolName: canonicalizeAgyToolName(call.name),
-          content: [{ type: "text", text }],
+          content,
           isError: failed,
           timestamp: resultMs,
           ...(timing.durationMs !== undefined
@@ -718,8 +930,31 @@ export async function buildAgyPiSession(
         });
         break;
       }
+      case "SYSTEM_MESSAGE": {
+        if (!options.includeSystemAssignments) break;
+        const parsed = readAgySystemAssignment(step.content);
+        if (!parsed) break;
+        // Skip redundant `[swarm] new board message #N` doorbell when the
+        // immediately following step carries the detailed assignment/board note.
+        if (parsed.isSwarmDoorbell) {
+          const nextStep = steps[index + 1];
+          if (
+            nextStep?.type === "SYSTEM_MESSAGE" &&
+            readAgySystemAssignment(nextStep.content)
+          ) {
+            break;
+          }
+        }
+        pending = [];
+        push(entryId, timestampMs, {
+          role: "user",
+          content: [{ type: "text", text: parsed.text }],
+          timestamp: timestampMs,
+        });
+        break;
+      }
       default:
-        // SYSTEM_MESSAGE and other runtime plumbing are not conversation.
+        // Other runtime plumbing steps are not conversation.
         break;
     }
   }
@@ -766,14 +1001,62 @@ export async function readAgyTranscript(
 }
 
 /**
+ * Detect structured user-facing explanations that happen to share a planner
+ * step with follow-up tool calls (for example answering "why did model X win?"
+ * with sections/lists/tables before kicking off a script in the same step).
+ *
+ * Short single-paragraph narration ("Let me check X", "Finished scanning, now
+ * writing the report") stays folded with the work.
+ */
+export function isSubstantiveAgyReply(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+
+  let listItemCount = 0;
+
+  for (const line of trimmed.split(/\r?\n/u)) {
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})/u.exec(line);
+    if (fenceMatch?.[1]) {
+      return true;
+    }
+
+    if (/^ {0,3}#{1,6}\s+\S/u.test(line)) return true;
+    if (
+      /^ {0,3}(?:-\s*-\s*-[-\s]*|\*\s*\*\s*\*[\*\s]*|_\s*_\s*_[_\s]*)$/u.test(
+        line,
+      )
+    ) {
+      return true;
+    }
+    if (
+      /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*(?::?-{3,}:?\s*)?\|?\s*$/u.test(line)
+    ) {
+      return true;
+    }
+    if (/^\s*(?:[-*+]|\d+[.)])\s+\S/u.test(line)) {
+      listItemCount += 1;
+    }
+  }
+
+  const compactLength = trimmed.replace(/\s+/gu, "").length;
+  if (listItemCount >= 2 && compactLength >= 100) return true;
+
+  const paragraphs = trimmed
+    .split(/\r?\n\s*\r?\n/u)
+    .filter((paragraph) => paragraph.trim().length > 0);
+  return paragraphs.length >= 2 && compactLength >= 220;
+}
+
+/**
  * Mark agy replies addressed to the user as final answers so the display
  * keeps them outside the folded work (like Codex `final_answer`).
  *
  * agy runs one prompt as a chain of planner steps. A step with text and no
  * tool call is where agy yields (the turn's answer, or a pause while
  * background tasks run); text next to `ask_question` is the report the
- * question is about. Text that merely accompanies ordinary tool calls
- * ("let me check X") stays part of the work.
+ * question is about; structured multi-point explanations that also start the
+ * next batch of tools are answers to the user rather than tool narration.
+ * Short progress sentences ("let me check X") stay part of the work.
  */
 export function annotateAgyReplyPhases(messages: Message[]): Message[] {
   for (const message of messages) {
@@ -781,19 +1064,22 @@ export function annotateAgyReplyPhases(messages: Message[]): Message[] {
     if (!parseAgyStepEntryId(message.uuid ?? "")) continue;
     const content = message.message?.content;
     if (!Array.isArray(content)) continue;
-    const hasText = content.some(
-      (block) =>
-        block?.type === "text" &&
-        typeof block.text === "string" &&
-        block.text.trim().length > 0,
-    );
-    if (!hasText) continue;
+    const textContent = content
+      .flatMap((block) =>
+        block?.type === "text" && typeof block.text === "string"
+          ? [block.text]
+          : [],
+      )
+      .join("\n")
+      .trim();
+    if (!textContent) continue;
     const tools = content.filter((block) => block?.type === "tool_use");
     const repliesToUser =
       tools.length === 0 ||
       tools.some(
         (block) => (block as { name?: unknown }).name === "AskUserQuestion",
-      );
+      ) ||
+      isSubstantiveAgyReply(textContent);
     if (repliesToUser) message.codexMessagePhase = "final_answer";
   }
   return messages;

@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { ACPClient } from "../../../src/sdk/providers/acp/client.js";
 
 type ACPConnectionStub = {
+  newSession?: (params: unknown) => Promise<unknown>;
   loadSession: (params: unknown) => Promise<unknown>;
   resumeSession: (params: unknown) => Promise<unknown>;
   setSessionConfigOption?: (params: unknown) => Promise<unknown>;
@@ -11,6 +12,9 @@ type ACPConnectionStub = {
 type ACPClientInternals = {
   process: ChildProcess | null;
   connection: ACPConnectionStub | null;
+  createClientHandlers: () => {
+    sessionUpdate: (params: unknown) => Promise<void>;
+  };
 };
 
 function setChildState(
@@ -136,6 +140,66 @@ describe("ACPClient session lifecycle", () => {
       sessionId: "session-1",
       configId: "thinking",
       value: "max",
+    });
+  });
+
+  it("syncs cached sessionModes on current_mode_update while keeping availableModes", async () => {
+    const newSession = vi.fn().mockResolvedValue({
+      sessionId: "session-1",
+      modes: {
+        currentModeId: "plan",
+        availableModes: [
+          { id: "default", name: "Default" },
+          { id: "auto", name: "Auto" },
+          { id: "plan", name: "Plan" },
+        ],
+      },
+    });
+    const client = new ACPClient();
+    setConnection(client, {
+      newSession,
+      loadSession: vi.fn(),
+      resumeSession: vi.fn(),
+    });
+
+    await client.newSession("/tmp/project");
+    const handlers = (
+      client as unknown as ACPClientInternals
+    ).createClientHandlers();
+    await handlers.sessionUpdate({
+      sessionId: "session-1",
+      update: {
+        sessionUpdate: "current_mode_update",
+        currentModeId: "default",
+      },
+    });
+
+    expect(client.getSessionModes("session-1")).toEqual({
+      currentModeId: "default",
+      availableModes: [
+        { id: "default", name: "Default" },
+        { id: "auto", name: "Auto" },
+        { id: "plan", name: "Plan" },
+      ],
+    });
+  });
+
+  it("records current_mode_update even before modes are advertised", async () => {
+    const client = new ACPClient();
+    const handlers = (
+      client as unknown as ACPClientInternals
+    ).createClientHandlers();
+    await handlers.sessionUpdate({
+      sessionId: "session-2",
+      update: {
+        sessionUpdate: "current_mode_update",
+        currentModeId: "accept-edits",
+      },
+    });
+
+    expect(client.getSessionModes("session-2")).toEqual({
+      currentModeId: "accept-edits",
+      availableModes: [],
     });
   });
 });

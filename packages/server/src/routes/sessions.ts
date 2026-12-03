@@ -659,7 +659,11 @@ async function resolveReaderForSession(
     toProviderResolutionDeps(deps),
     preferredProvider,
   );
-  return resolved?.source.reader ?? deps.readerFactory(project);
+  if (resolved) return resolved.source.reader;
+  if (preferredProvider === "agy" && deps.agyReaderFactory) {
+    return deps.agyReaderFactory(project.path);
+  }
+  return deps.readerFactory(project);
 }
 
 function toProviderResolutionDeps(deps: SessionsDeps): ProviderResolutionDeps {
@@ -1178,6 +1182,7 @@ export function createSessionsRoutes(deps: SessionsDeps): Hono {
         ? {
             liveCommands: () =>
               runtimeController.getSupportedCommands(liveProcess.id),
+            liveCommandsUpdatedAt: liveProcess.startedAt,
           }
         : {}),
       ...(liveProcess && provider === "codex" && sessionId
@@ -1288,6 +1293,56 @@ export function createSessionsRoutes(deps: SessionsDeps): Hono {
       return c.json(agentSession);
     },
   );
+
+  // GET /api/projects/:projectId/sessions/:sessionId/swarm - Read-only native Swarm board & member snapshot
+  routes.get("/projects/:projectId/sessions/:sessionId/swarm", async (c) => {
+    const projectId = c.req.param("projectId");
+    if (!isUrlProjectId(projectId)) {
+      return c.json({ error: "Invalid project ID format" }, 400);
+    }
+    const project = await deps.scanner.getOrCreateProject(projectId);
+    if (!project) return c.json({ error: "Project not found" }, 404);
+
+    const requestedSessionId = c.req.param("sessionId");
+    const process =
+      await runtimeController.getProcessSnapshotForSession(requestedSessionId);
+    const liveProcess = process?.projectId === projectId ? process : undefined;
+    const sessionId =
+      liveProcess?.sessionId ??
+      deps.sessionMetadataService?.getCanonicalSessionId?.(
+        requestedSessionId,
+      ) ??
+      requestedSessionId;
+
+    let reader = await resolveReaderForSession(deps, project, sessionId);
+    if (
+      !reader.getSwarmSnapshot &&
+      liveProcess?.provider === "agy" &&
+      deps.agyReaderFactory
+    ) {
+      reader = deps.agyReaderFactory(project.path);
+    }
+
+    const rawSince = c.req.query("sinceSeq");
+    const rawLimit = c.req.query("limit");
+    const sinceSeq =
+      rawSince !== undefined && /^\d+$/.test(rawSince)
+        ? Number(rawSince)
+        : undefined;
+    const limit =
+      rawLimit !== undefined && /^\d+$/.test(rawLimit)
+        ? Number(rawLimit)
+        : undefined;
+
+    const snapshot = await reader.getSwarmSnapshot?.(sessionId, {
+      ...(sinceSeq !== undefined ? { sinceSeq } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    if (!snapshot) {
+      return c.json({ error: "Swarm not found" }, 404);
+    }
+    return c.json(snapshot);
+  });
 
   // GET /api/projects/:projectId/sessions/:sessionId/metadata - Get session metadata only (no messages)
   // Lightweight endpoint for refreshing title, status, etc. without re-fetching all messages

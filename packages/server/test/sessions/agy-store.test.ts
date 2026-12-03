@@ -7,6 +7,8 @@ import { AgySessionReader } from "../../src/sessions/agy-reader.js";
 import {
   agySessionIdFromWatchPath,
   annotateAgyReplyPhases,
+  buildAgyPiSession,
+  extractAgyPayloadCallIds,
   findAgySessionRecord,
   listAgySessionRecords,
   parseAgyTime,
@@ -15,7 +17,9 @@ import {
   readAgyUserText,
 } from "../../src/sessions/agy-store.js";
 import {
+  canonicalizeAgyToolName,
   cleanAgyToolOutput,
+  normalizeAgyToolArguments,
   readAgyToolTiming,
 } from "../../src/sessions/agy-tools.js";
 
@@ -439,6 +443,83 @@ describe("agy store helpers", () => {
     ).toBe(SESSION_ID);
     expect(agySessionIdFromWatchPath("/h/other/file")).toBeNull();
   });
+
+  it("extracts numeric and alphanumeric protobuf call ids without trailing tag bytes", () => {
+    const first = "call_01AbCdEfGhIjKlMnOpQr";
+    const second = "toolu_01XyZ987654321_abc";
+    const payload = Buffer.concat([
+      Buffer.from([0x12, first.length]),
+      Buffer.from(first, "utf8"),
+      // Field 6 wire type 2 tag is 0x32 ('2'), an ASCII digit right after the id!
+      Buffer.from([0x32, second.length]),
+      Buffer.from(second, "utf8"),
+      Buffer.from([0x32, 0x01, 0x78]),
+    ]);
+    expect(extractAgyPayloadCallIds(payload)).toEqual([first, second]);
+  });
+
+  it("adapts edit_file and update_steps and preserves GENERIC media images", async () => {
+    expect(canonicalizeAgyToolName("edit_file")).toBe("Edit");
+    expect(
+      normalizeAgyToolArguments("edit_file", {
+        Path: "/w/src/a.ts",
+        Target: "oldLine",
+        Replacement: "",
+      }),
+    ).toMatchObject({
+      file_path: "/w/src/a.ts",
+      old_string: "oldLine",
+      new_string: "",
+    });
+
+    expect(canonicalizeAgyToolName("update_steps")).toBe("UpdatePlan");
+    expect(
+      normalizeAgyToolArguments("update_steps", {
+        steps: [
+          { title: "Step one", status: "done" },
+          { title: "Step two", status: "in_progress" },
+          { title: "Step three", status: "skipped" },
+        ],
+      }),
+    ).toMatchObject({
+      plan: [
+        { step: "Step one", status: "completed" },
+        { step: "Step two", status: "in_progress" },
+        { step: "Step three (skipped)", status: "pending" },
+      ],
+    });
+
+    const piSession = await buildAgyPiSession(
+      [
+        {
+          stepIndex: 1,
+          type: "PLANNER_RESPONSE",
+          media: [],
+          toolCalls: [{ name: "read_file", args: { Path: "/w/shot.png" } }],
+        },
+        {
+          stepIndex: 2,
+          type: "GENERIC",
+          status: "DONE",
+          content:
+            "Created At: 2026-11-21T16:58:04+08:00\nCompleted At: 2026-11-21T16:58:05+08:00\n",
+          media: [{ mimeType: "image/png", uri: "file:///w/shot.png" }],
+          toolCalls: [],
+        },
+      ],
+      { sessionId: SESSION_ID, cwd: "/w", createdAtMs: 1_000 },
+      new Map(),
+      { deferMedia: true },
+    );
+    const toolResult = piSession.entries[1];
+    expect(
+      toolResult?.type === "message" &&
+        toolResult.message.role === "toolResult" &&
+        toolResult.message.content,
+    ).toEqual([
+      { type: "image", data: "", mimeType: "image/png", deferred: true },
+    ]);
+  });
 });
 
 describe("agy reply phases", () => {
@@ -465,6 +546,30 @@ describe("agy reply phases", () => {
         { type: "text", text: "Let me check the migrations." },
         { type: "tool_use", id: "c2", name: "Bash", input: {} },
       ]),
+      // Longer single-paragraph narration still belongs to the work fold.
+      assistant("agy-step-158", [
+        {
+          type: "text",
+          text: "已完成 2026 最新 16GB 显卡适配开源模型盘点与全谱系量化技术底层机制梳理，接下来整合本轮全部 30+ 组真机实测数据，输出完整技术报告与选型手册。",
+        },
+        { type: "tool_use", id: "c2b", name: "Write", input: {} },
+      ]),
+      // Structured explanation answering a user question while also kicking off tools.
+      assistant("agy-step-159", [
+        {
+          type: "text",
+          text: [
+            "先直接揭晓为什么 `Qwen3.6-35B-A3B` 表现突出：",
+            "1. **双重降维架构**：35B 总参每步仅激活 3B 稀疏专家，同时 75% 层采用 Gated DeltaNet 线性注意力，256K KV 缓存缩减四分之三；",
+            "2. **真机实测表现**：满血 256K 下 Decode 仍达 42.4 tok/s，三针检索全中且无页抖动悬崖。",
+            "",
+            "---",
+            "",
+            "接下来开始清理过渡权重并同步注册表。",
+          ].join("\n"),
+        },
+        { type: "tool_use", id: "c2c", name: "Read", input: {} },
+      ]),
       // Tool-only and thinking-only steps.
       assistant("agy-step-156", [
         { type: "tool_use", id: "c3", name: "Read", input: {} },
@@ -479,9 +584,64 @@ describe("agy reply phases", () => {
       ["agy-step-102", "final_answer"],
       ["agy-step-153", "final_answer"],
       ["agy-step-155", undefined],
+      ["agy-step-158", undefined],
+      ["agy-step-159", "final_answer"],
       ["agy-step-156", undefined],
       ["agy-step-157", undefined],
       ["live-1", undefined],
     ]);
+  });
+
+  it("extracts user-facing ArtifactMetadata and heading titles from file tools", () => {
+    const created = normalizeAgyToolArguments("write_file", {
+      Path: "/tmp/brain/c1/quant_report.md",
+      Content: [
+        "```python",
+        "# comment inside code fence",
+        "```",
+        "# **本地大模型量化技术全景报告**",
+        "",
+        "Body...",
+      ].join("\n"),
+      ArtifactMetadata: {
+        UserFacing: true,
+        Summary: "涵盖 Q3_K 与 IQ3 底层原理及 16GB 显卡模型选型。",
+        RequestFeedback: false,
+      },
+    });
+    expect(created.artifact).toEqual({
+      userFacing: true,
+      title: "本地大模型量化技术全景报告",
+      summary: "涵盖 Q3_K 与 IQ3 底层原理及 16GB 显卡模型选型。",
+      requestFeedback: false,
+    });
+
+    const appended = normalizeAgyToolArguments("write_file", {
+      Path: "/tmp/brain/c1/quant_report.md",
+      Append: true,
+      Content: "\n## 五、附录\n",
+      ArtifactMetadata: JSON.stringify({
+        UserFacing: true,
+        Summary: "已追加 18 款入库模型标定总表。",
+        RequestFeedback: false,
+      }),
+    });
+    expect(appended.artifact).toEqual({
+      userFacing: true,
+      summary: "已追加 18 款入库模型标定总表。",
+      updated: true,
+      requestFeedback: false,
+    });
+
+    const internalOnly = normalizeAgyToolArguments("write_file", {
+      Path: "/tmp/brain/c1/scratch/helper.py",
+      Content: "# not an artifact",
+      ArtifactMetadata: {
+        UserFacing: false,
+        Summary: "internal scratch",
+        RequestFeedback: false,
+      },
+    });
+    expect(internalOnly.artifact).toBeUndefined();
   });
 });

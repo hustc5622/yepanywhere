@@ -15,6 +15,10 @@ import {
   getAgyLoginService,
 } from "../sdk/providers/agy-login.js";
 import {
+  closeAllAgyWarmClients,
+  warmAgyClient,
+} from "../sdk/providers/agy-prepare.js";
+import {
   type AgyUsageService,
   getAgyUsageService,
 } from "../sdk/providers/agy-usage.js";
@@ -147,11 +151,20 @@ export function createProvidersRoutes(deps: ProviderRouteDeps = {}): Hono {
     return c.json({ login: (await agyLogin()).getLoginState() });
   });
 
+  const closeAgyWarm = async () => {
+    if (deps.runtimeController?.mode === "external") {
+      await deps.runtimeController.closeAgyWarm?.().catch(() => undefined);
+    } else {
+      await closeAllAgyWarmClients().catch(() => undefined);
+    }
+  };
+
   routes.post("/agy/login/code", async (c) => {
     if (agyDisabled()) return c.json({ error: "Provider not found" }, 404);
     const body = await readJsonObject(c);
     try {
       const login = await (await agyLogin()).submitCode(body.code);
+      if (login.status === "completed") await closeAgyWarm();
       return c.json({ login, error: null });
     } catch (error) {
       return c.json({ login: null, error: errorText(error) }, 400);
@@ -168,10 +181,24 @@ export function createProvidersRoutes(deps: ProviderRouteDeps = {}): Hono {
     if (agyDisabled()) return c.json({ error: "Provider not found" }, 404);
     try {
       await (await agyLogin()).logout();
+      await closeAgyWarm();
       return c.json({ ok: true });
     } catch (error) {
       return c.json({ error: errorText(error) }, 400);
     }
+  });
+
+  routes.post("/agy/warm", async (c) => {
+    if (agyDisabled()) return c.json({ error: "Provider not found" }, 404);
+    const body = await readJsonObject(c);
+    const cwd = cursorPrepareCwd(body);
+    if (!cwd) return c.json({ ok: true });
+    if (deps.runtimeController?.mode === "external") {
+      void deps.runtimeController.warmAgy?.({ cwd }).catch(() => undefined);
+    } else {
+      void warmAgyClient({ cwd }).catch(() => undefined);
+    }
+    return c.json({ ok: true });
   });
 
   routes.post("/cursor/prepare", async (c) => {

@@ -25,6 +25,7 @@ const AGY_TOOL_NAMES: Record<string, string> = {
   read_resource: "Read",
   write_file: "Write",
   write_to_file: "Write",
+  edit_file: "Edit",
   replace_file_content: "Edit",
   multi_replace_file_content: "Edit",
   sed_file: "Edit",
@@ -34,7 +35,10 @@ const AGY_TOOL_NAMES: Record<string, string> = {
   search_web: "WebSearch",
   read_url_content: "WebFetch",
   invoke_subagent: "Task",
+  send_message: "agy_send_message",
+  manage_subagents: "agy_manage_subagents",
   ask_question: "AskUserQuestion",
+  update_steps: "UpdatePlan",
 };
 
 function firstString(
@@ -70,6 +74,79 @@ function parseMaybeJson(value: unknown): unknown {
   }
 }
 
+export interface AgyNormalizedArtifact {
+  userFacing: true;
+  title?: string;
+  summary?: string;
+  updated?: true;
+  requestFeedback?: boolean;
+}
+
+function extractMarkdownHeadingTitle(content: string): string | undefined {
+  let fence: { char: "`" | "~"; length: number } | null = null;
+  for (const rawLine of content.split(/\r?\n/u)) {
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})/u.exec(rawLine);
+    if (fenceMatch?.[1]) {
+      const char = fenceMatch[1][0] as "`" | "~";
+      const length = fenceMatch[1].length;
+      if (!fence) {
+        fence = { char, length };
+        continue;
+      }
+      if (
+        fence.char === char &&
+        length >= fence.length &&
+        rawLine.trim() === fenceMatch[1]
+      ) {
+        fence = null;
+        continue;
+      }
+    }
+    if (fence) continue;
+
+    const heading = /^ {0,3}#\s+(.+?)\s*#*$/u.exec(rawLine);
+    if (!heading?.[1]) continue;
+    const cleaned = heading[1]
+      .replace(/\[([^\]]+)\]\([^)]+\)/gu, "$1")
+      .replace(/\*\*([^*]+)\*\*/gu, "$1")
+      .trim();
+    if (cleaned) return cleaned.slice(0, 512);
+  }
+  return undefined;
+}
+
+function extractAgyUserFacingArtifact(
+  native: Record<string, unknown>,
+  options: { content?: string; isEdit?: boolean } = {},
+): AgyNormalizedArtifact | undefined {
+  const rawMeta = parseMaybeJson(native.ArtifactMetadata);
+  if (!isRecord(rawMeta) || rawMeta.UserFacing !== true) return undefined;
+
+  const summary =
+    typeof rawMeta.Summary === "string" && rawMeta.Summary.trim()
+      ? rawMeta.Summary.trim().slice(0, 2_048)
+      : undefined;
+  const title = options.content
+    ? extractMarkdownHeadingTitle(options.content)
+    : undefined;
+  const updated =
+    options.isEdit === true ||
+    native.Append === true ||
+    native.Append === "true";
+  const requestFeedback =
+    typeof rawMeta.RequestFeedback === "boolean"
+      ? rawMeta.RequestFeedback
+      : undefined;
+
+  return {
+    userFacing: true,
+    ...(title ? { title } : {}),
+    ...(summary ? { summary } : {}),
+    ...(updated ? { updated: true } : {}),
+    ...(requestFeedback !== undefined ? { requestFeedback } : {}),
+  };
+}
+
 /** AskUserQuestion input from `ask_question {questions:[{question, options, is_multi_select}]}`. */
 function adaptQuestions(input: Record<string, unknown>): unknown[] {
   const raw = Array.isArray(input.questions) ? input.questions : [];
@@ -82,6 +159,33 @@ function adaptQuestions(input: Record<string, unknown>): unknown[] {
       .map((label) => ({ label, description: "" })),
     multiSelect: question.is_multi_select === true,
   }));
+}
+
+/** UpdatePlan input from `update_steps {steps:[{title, status}]}`. */
+function adaptPlanSteps(
+  input: Record<string, unknown>,
+): Array<{ step: string; status: "pending" | "in_progress" | "completed" }> {
+  const raw = Array.isArray(input.steps) ? input.steps : [];
+  return raw.flatMap((entry) => {
+    if (!isRecord(entry) || typeof entry.title !== "string") return [];
+    const title = entry.title.trim();
+    if (!title) return [];
+    const rawStatus =
+      typeof entry.status === "string" ? entry.status.trim().toLowerCase() : "";
+    const status =
+      rawStatus === "done" || rawStatus === "completed"
+        ? "completed"
+        : rawStatus === "in_progress"
+          ? "in_progress"
+          : "pending";
+    const suffix =
+      rawStatus === "skipped"
+        ? " (skipped)"
+        : rawStatus === "failed"
+          ? " (failed)"
+          : "";
+    return [{ step: `${title}${suffix}`, status }];
+  });
 }
 
 export function normalizeAgyToolArguments(
@@ -123,24 +227,42 @@ export function normalizeAgyToolArguments(
         "path",
       ]);
       const content = firstString(native, ["CodeContent", "Content"]) ?? "";
+      const artifact = extractAgyUserFacingArtifact(native, { content });
       return withCanonicalFilePath({
         ...native,
         ...(filePath ? { file_path: filePath } : {}),
         content,
+        ...(artifact ? { artifact } : {}),
       });
     }
+    case "edit_file":
     case "replace_file_content":
     case "sed_file": {
       const filePath = firstString(native, [
         "TargetFile",
         "AbsolutePath",
         "Path",
+        "path",
       ]);
+      const oldString =
+        typeof native.Target === "string"
+          ? native.Target
+          : typeof native.TargetContent === "string"
+            ? native.TargetContent
+            : "";
+      const newString =
+        typeof native.Replacement === "string"
+          ? native.Replacement
+          : typeof native.ReplacementContent === "string"
+            ? native.ReplacementContent
+            : "";
+      const artifact = extractAgyUserFacingArtifact(native, { isEdit: true });
       return withCanonicalFilePath({
         ...native,
         ...(filePath ? { file_path: filePath } : {}),
-        old_string: firstString(native, ["TargetContent"]) ?? "",
-        new_string: firstString(native, ["ReplacementContent"]) ?? "",
+        old_string: oldString,
+        new_string: newString,
+        ...(artifact ? { artifact } : {}),
       });
     }
     case "multi_replace_file_content": {
@@ -151,6 +273,7 @@ export function normalizeAgyToolArguments(
       ]);
       const chunks = parseMaybeJson(native.ReplacementChunks);
       const pairs = (Array.isArray(chunks) ? chunks : []).filter(isRecord);
+      const artifact = extractAgyUserFacingArtifact(native, { isEdit: true });
       return withCanonicalFilePath({
         ...native,
         ...(filePath ? { file_path: filePath } : {}),
@@ -166,6 +289,7 @@ export function normalizeAgyToolArguments(
               : "",
           )
           .join("\n…\n"),
+        ...(artifact ? { artifact } : {}),
       });
     }
     case "list_dir":
@@ -198,16 +322,36 @@ export function normalizeAgyToolArguments(
       };
     case "invoke_subagent": {
       const prompt = firstString(native, ["Prompt", "Task", "Input"]) ?? "";
+      const model = firstString(native, ["Model", "model"]);
       return {
         ...native,
         description:
           firstString(native, ["Description", "Role", "TypeName"]) ?? "",
         prompt,
         subagent_type: firstString(native, ["TypeName", "Role"]) ?? "agent",
+        ...(model && model !== "inherit" ? { model } : {}),
+      };
+    }
+    case "send_message": {
+      const recipient = firstString(native, ["Recipient", "recipient"]) ?? "";
+      const message = firstString(native, ["Message", "message"]) ?? "";
+      return {
+        ...native,
+        recipient,
+        message,
+      };
+    }
+    case "manage_subagents": {
+      const action = firstString(native, ["Action", "action"]) ?? "";
+      return {
+        ...native,
+        action,
       };
     }
     case "ask_question":
       return { ...native, questions: adaptQuestions(native) };
+    case "update_steps":
+      return { ...native, plan: adaptPlanSteps(native) };
     case "call_mcp_tool": {
       const args = parseMaybeJson(native.Arguments);
       return isRecord(args) ? args : native;
@@ -231,8 +375,46 @@ export function inferAgyNativeToolName(update: {
   const has = (key: string) => input[key] !== undefined;
   if (has("CommandLine")) return "run_command";
   if (Array.isArray(input.questions)) return "ask_question";
+  if (Array.isArray(input.steps)) return "update_steps";
   if (has("ServerName") && has("ToolName")) return "call_mcp_tool";
+  if (has("TypeName") && has("Prompt")) return "invoke_subagent";
+  if (has("Recipient") && has("Message")) return "send_message";
+  if (
+    has("ConversationIds") ||
+    (typeof input.Action === "string" &&
+      !has("TaskId") &&
+      (input.Action === "kill_all" ||
+        (typeof update.title === "string" && /subagent/i.test(update.title))))
+  ) {
+    return "manage_subagents";
+  }
+  if (
+    typeof input.action === "string" &&
+    (has("brief") ||
+      has("workspace") ||
+      has("fork") ||
+      has("tasks") ||
+      ["status", "models", "add", "model", "kill", "title", "channel"].includes(
+        input.action,
+      ))
+  ) {
+    return "swarm";
+  }
+  if (has("mentions_only")) return "swarm_wait";
+  if (has("since")) {
+    return typeof update.title === "string" && /wait/i.test(update.title)
+      ? "swarm_wait"
+      : "read_board";
+  }
+  if (
+    typeof input.text === "string" &&
+    !has("Recipient") &&
+    Object.keys(input).every((key) => key === "text" || key === "channel")
+  ) {
+    return "post_message";
+  }
   if (has("ReplacementChunks")) return "multi_replace_file_content";
+  if (has("Target") || has("Replacement")) return "edit_file";
   if (has("TargetContent") || has("ReplacementContent")) {
     return "replace_file_content";
   }

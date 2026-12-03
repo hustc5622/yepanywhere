@@ -422,6 +422,23 @@ export class HttpRuntimeController implements RuntimeController {
     );
   }
 
+  async warmAgy(input: { cwd: string }): Promise<void> {
+    await this.request(
+      "/agy/warm",
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+      "slow",
+    );
+  }
+
+  async closeAgyWarm(): Promise<void> {
+    await this.request("/agy/warm/close", {
+      method: "POST",
+    });
+  }
+
   async queueMessage(
     input: QueueRuntimeMessageRequest,
   ): Promise<RuntimeQueueMessageResponse> {

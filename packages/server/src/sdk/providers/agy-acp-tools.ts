@@ -4,6 +4,7 @@
  * and model / thinking selection through ACP config options.
  */
 
+import type { ClientCapabilities } from "@agentclientprotocol/sdk";
 import { getLogger } from "../../logging/logger.js";
 import {
   cleanAgyToolOutput,
@@ -19,6 +20,16 @@ import {
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
+
+/**
+ * Form elicitation lets `ask_question` reach Yep as a questionnaire instead
+ * of being printed and ending the turn.
+ */
+export const AGY_CLIENT_CAPABILITIES = {
+  fs: { readTextFile: false, writeTextFile: false },
+  terminal: false,
+  elicitation: { form: {} },
+} as unknown as ClientCapabilities;
 
 /** ACP error code agy returns before the user signed in. */
 const AUTH_REQUIRED_CODE = -32000;
@@ -75,7 +86,16 @@ export function agyToolResultText(update: {
       return raw.error.message;
     }
   }
-  return textFromContentList(update.content);
+  const fromContent = textFromContentList(update.content);
+  if (fromContent) return fromContent;
+  if (isRecord(raw) && Object.keys(raw).length > 0) {
+    try {
+      return JSON.stringify(raw);
+    } catch {
+      return "";
+    }
+  }
+  return "";
 }
 
 /**

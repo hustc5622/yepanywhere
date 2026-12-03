@@ -1,26 +1,50 @@
+import { lstat, readdir } from "node:fs/promises";
+import { join } from "node:path";
 import {
   type AgentMapping,
+  type AgySwarmSnapshotResponse,
   type PiMessageEntry,
   type PiSessionContent,
   type PiSessionEntry,
   type ProviderName,
   SESSION_TITLE_MAX_LENGTH,
   type SessionBranchState,
+  type SubagentDescriptor,
+  type SubagentMetrics,
+  type SubagentStatus,
   type UrlProjectId,
+  formatAgyModelLabel,
   getAgyContextWindow,
+  isSafeManagedUploadFileName,
+  isSafeUploadSessionId,
+  isUrlProjectId,
+  managedUploadRef,
+  managedUploadRefFromLegacyPath,
+  parseManagedUploadRef,
 } from "@yep-anywhere/shared";
 import { getLogger } from "../logging/logger.js";
-import { canonicalizeProjectPath } from "../projects/paths.js";
+import { canonicalizeProjectPath, encodeProjectId } from "../projects/paths.js";
+import { withSqliteDatabase } from "../sqlite/query.js";
 import type { SessionSummary } from "../supervisor/types.js";
+import { UPLOADS_DIR } from "../uploads/index.js";
 import {
   AGY_DATA_DIR,
   type AgySessionRecord,
+  type AgyTranscriptOptions,
+  agyTranscriptPath,
   annotateAgyReplyPhases,
   getAgyTranscriptStats,
   listAgySessionRecords,
   parseAgyStepEntryId,
   readAgyTranscript,
 } from "./agy-store.js";
+import {
+  type ReadAgySwarmSnapshotOptions,
+  buildAgyAgentMappings,
+  readAgySwarmSnapshotSync,
+  resolveAgyDescendantInTree,
+  swarmSubagentStatusToAgentStatus,
+} from "./agy-swarm.js";
 import {
   type CopiedPrefixFamilySession,
   type CopiedPrefixMessage,
@@ -48,6 +72,8 @@ export interface AgyForkLineage {
 
 export interface AgySessionReaderOptions {
   dataDir?: string;
+  /** Override for managed uploads root (defaults to UPLOADS_DIR). */
+  uploadsDir?: string;
   projectPath?: string;
   getContextWindow?: (
     model: string | undefined,
@@ -76,6 +102,7 @@ function truncateTitle(text: string | null): string | null {
  */
 export class AgySessionReader implements ISessionReader {
   private readonly dataDir: string;
+  private readonly uploadsDir: string;
   private readonly projectPath: string | undefined;
   private readonly getContextWindow?: AgySessionReaderOptions["getContextWindow"];
   private readonly getForkLineage?: AgySessionReaderOptions["getForkLineage"];
@@ -83,6 +110,7 @@ export class AgySessionReader implements ISessionReader {
 
   constructor(options: AgySessionReaderOptions = {}) {
     this.dataDir = options.dataDir ?? AGY_DATA_DIR;
+    this.uploadsDir = options.uploadsDir ?? UPLOADS_DIR;
     this.projectPath = options.projectPath
       ? canonicalizeProjectPath(options.projectPath)
       : undefined;
@@ -127,7 +155,7 @@ export class AgySessionReader implements ISessionReader {
     if (!record) return null;
     const deferMedia = options?.deferMedia === true;
     const deferThinking = options?.deferThinking === true;
-    const session = await readAgyTranscript(record, {
+    const session = await this.readSessionTranscript(record, {
       deferMedia,
       deferThinking,
     });
@@ -182,12 +210,38 @@ export class AgySessionReader implements ISessionReader {
     return summary ? { summary, ...stats } : null;
   }
 
-  async getAgentMappings(): Promise<AgentMapping[]> {
-    return [];
+  async getAgentMappings(sessionId?: string): Promise<AgentMapping[]> {
+    if (!sessionId) return [];
+    const rootRecord = await this.resolveScopedRootRecord(sessionId);
+    if (this.projectPath && !rootRecord) return [];
+    return buildAgyAgentMappings(sessionId, this.dataDir);
   }
 
-  async getAgentSession(): Promise<AgentSessionResult | null> {
-    return null;
+  async getAgentSession(
+    agentId: string,
+    sessionId?: string,
+  ): Promise<AgentSessionResult | null> {
+    if (!sessionId) return null;
+    return this.readChildSessionInTree(agentId, sessionId);
+  }
+
+  async getAgentSessionInTree(
+    agentId: string,
+    rootSessionId: string,
+  ): Promise<AgentSessionResult | null> {
+    return this.readChildSessionInTree(agentId, rootSessionId);
+  }
+
+  async getSwarmSnapshot(
+    sessionId: string,
+    options?: Omit<ReadAgySwarmSnapshotOptions, "dataDir">,
+  ): Promise<AgySwarmSnapshotResponse | null> {
+    const rootRecord = await this.resolveScopedRootRecord(sessionId);
+    if (this.projectPath && !rootRecord) return null;
+    return readAgySwarmSnapshotSync(sessionId, {
+      dataDir: this.dataDir,
+      ...options,
+    });
   }
 
   async getSessionFilePath(sessionId: string): Promise<string | null> {
@@ -281,7 +335,7 @@ export class AgySessionReader implements ISessionReader {
           const session =
             id === sessionId && currentSession
               ? currentSession
-              : await readAgyTranscript(record, {
+              : await this.readSessionTranscript(record, {
                   deferMedia: true,
                   deferThinking: true,
                   resolveCallIds: false,
@@ -413,6 +467,519 @@ export class AgySessionReader implements ISessionReader {
     // catalog; retry once with a fresh read before reporting a miss.
     return match(await this.scopedRecords(true));
   }
+
+  private async readSessionTranscript(
+    record: AgySessionRecord,
+    options: AgyTranscriptOptions,
+  ): Promise<PiSessionContent | null> {
+    const session = await readAgyTranscript(record, options);
+    if (!session) return null;
+    await repairForkedUploadPaths(
+      session,
+      record.sessionId,
+      encodeProjectId(canonicalizeProjectPath(record.cwd)),
+      this.forkAncestorsOf(record.sessionId),
+      this.uploadsDir,
+    );
+    return session;
+  }
+
+  private forkAncestorsOf(sessionId: string): string[] {
+    const lineage = this.getForkLineage?.();
+    if (!lineage || lineage.length === 0) return [];
+    const parentOf = new Map<string, string>();
+    for (const edge of lineage) {
+      if (edge.sessionId !== edge.forkParentSessionId) {
+        parentOf.set(edge.sessionId, edge.forkParentSessionId);
+      }
+    }
+    const ancestors: string[] = [];
+    const seen = new Set<string>([sessionId]);
+    let current = sessionId;
+    for (;;) {
+      const parent = parentOf.get(current);
+      if (!parent || seen.has(parent)) break;
+      seen.add(parent);
+      ancestors.push(parent);
+      current = parent;
+    }
+    return ancestors;
+  }
+
+  /**
+   * Resolve the root session record in this project scope for `sessionId`
+   * (either `sessionId` itself when it is a top-level conversation, or its
+   * top-level ancestor when `sessionId` is a Swarm worker / subagent).
+   */
+  private async resolveScopedRootRecord(
+    sessionId: string,
+  ): Promise<AgySessionRecord | null> {
+    const direct = await this.findRecord(sessionId);
+    if (direct) return direct;
+
+    const summariesDb = join(this.dataDir, "conversation_summaries.db");
+    const rootId = await withSqliteDatabase<string | null>(
+      summariesDb,
+      null,
+      (db) => {
+        const stmt = db.prepare(
+          "SELECT parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?",
+        );
+        const visited = new Set<string>([sessionId]);
+        let current = sessionId;
+        for (let depth = 0; depth < 8; depth++) {
+          const row = stmt.get(current) as
+            | { parent_conversation_id?: unknown }
+            | undefined;
+          const parentId =
+            typeof row?.parent_conversation_id === "string"
+              ? row.parent_conversation_id.trim()
+              : "";
+          if (!parentId) return current === sessionId ? null : current;
+          if (visited.has(parentId)) return null;
+          visited.add(parentId);
+          current = parentId;
+        }
+        return null;
+      },
+    );
+    return rootId ? this.findRecord(rootId) : null;
+  }
+
+  private async readChildSessionInTree(
+    agentId: string,
+    anchorSessionId: string,
+  ): Promise<AgentSessionResult | null> {
+    const rootRecord = await this.resolveScopedRootRecord(anchorSessionId);
+    if (this.projectPath && !rootRecord) return null;
+
+    const child = await resolveAgyDescendantInTree(
+      agentId,
+      anchorSessionId,
+      this.dataDir,
+    );
+    if (!child) return null;
+
+    const childSession = await readAgyTranscript(
+      {
+        sessionId: agentId,
+        cwd: rootRecord?.cwd ?? this.projectPath ?? "",
+        createdAtMs: 0,
+        transcriptPath: agyTranscriptPath(agentId, this.dataDir),
+        conversationDbPath: join(
+          this.dataDir,
+          "conversations",
+          `${agentId}.db`,
+        ),
+      },
+      {
+        deferMedia: false,
+        deferThinking: false,
+        includeSystemAssignments: true,
+      },
+    );
+
+    const baseStatus: SubagentStatus = child.status ?? "starting";
+    if (!childSession) {
+      const status = swarmSubagentStatusToAgentStatus(baseStatus);
+      const descriptor: SubagentDescriptor = {
+        agentId,
+        parentAgentId: child.parentSessionId,
+        ...(child.toolUseId ? { parentToolUseId: child.toolUseId } : {}),
+        ...(child.role || child.subagentType
+          ? { type: child.role ?? child.subagentType }
+          : {}),
+        description: child.memberName
+          ? `@${child.memberName}`
+          : (child.title ?? agentId),
+        ...(child.swarmIndex !== undefined
+          ? { swarmIndex: child.swarmIndex }
+          : {}),
+        status: baseStatus,
+      };
+      return {
+        messages: [],
+        status,
+        ...(child.subagentType ? { agentType: child.subagentType } : {}),
+        descriptor,
+      };
+    }
+
+    const conversion = convertPiSession(childSession, {
+      getContextWindow: this.getContextWindow,
+    });
+    const messages = annotateAgyReplyPhases(conversion.messages);
+    const metrics = computeAgySubagentMetrics(childSession);
+
+    let subagentStatus: SubagentStatus = child.status ?? "running";
+    if (!child.status) {
+      if (conversion.derived.lastTurnStatus === "failed") {
+        subagentStatus = "failed";
+      } else if (conversion.derived.lastTurnStatus === "completed") {
+        subagentStatus = "completed";
+      } else if (messages.length === 0) {
+        subagentStatus = "starting";
+      } else {
+        subagentStatus = "running";
+      }
+    } else if (conversion.derived.lastTurnStatus === "failed") {
+      subagentStatus = "failed";
+    }
+
+    const startedAt = childSession.activeEntries[0]?.timestamp;
+    const completedAt =
+      subagentStatus === "completed" || subagentStatus === "failed"
+        ? childSession.activeEntries.at(-1)?.timestamp
+        : undefined;
+
+    const resolvedAgentType =
+      child.subagentType ??
+      formatAgyModelLabel(child.model ?? conversion.derived.model);
+
+    const descriptor: SubagentDescriptor = {
+      agentId,
+      parentAgentId: child.parentSessionId,
+      ...(child.toolUseId ? { parentToolUseId: child.toolUseId } : {}),
+      ...(child.role || resolvedAgentType
+        ? { type: child.role ?? resolvedAgentType }
+        : {}),
+      description: child.memberName
+        ? `@${child.memberName}`
+        : (child.title ?? agentId),
+      ...(child.swarmIndex !== undefined
+        ? { swarmIndex: child.swarmIndex }
+        : {}),
+      status: subagentStatus,
+      ...(startedAt ? { startedAt } : {}),
+      ...(completedAt ? { completedAt } : {}),
+    };
+
+    return {
+      messages,
+      status: swarmSubagentStatusToAgentStatus(subagentStatus),
+      ...(resolvedAgentType ? { agentType: resolvedAgentType } : {}),
+      ...(metrics ? { metrics } : {}),
+      descriptor,
+    };
+  }
+}
+
+function computeAgySubagentMetrics(
+  session: PiSessionContent,
+): SubagentMetrics | undefined {
+  let stepCount = 0;
+  let toolUseCount = 0;
+  let inputOther = 0;
+  let inputCacheRead = 0;
+  let output = 0;
+  let totalTokens = 0;
+  let contextTokens: number | undefined;
+  let hasUsage = false;
+
+  for (const entry of session.activeEntries) {
+    if (!isAgyMessageEntry(entry) || entry.message.role !== "assistant") {
+      continue;
+    }
+    stepCount += 1;
+    if (Array.isArray(entry.message.content)) {
+      for (const block of entry.message.content) {
+        if (block?.type === "toolCall") toolUseCount += 1;
+      }
+    }
+    const usage = entry.message.usage;
+    if (usage) {
+      hasUsage = true;
+      inputOther += usage.input ?? 0;
+      inputCacheRead += usage.cacheRead ?? 0;
+      output += usage.output ?? 0;
+      totalTokens += usage.totalTokens ?? 0;
+      const stepContext = (usage.input ?? 0) + (usage.cacheRead ?? 0);
+      if (stepContext > 0) contextTokens = stepContext;
+    }
+  }
+
+  const firstTs = session.activeEntries[0]?.timestamp;
+  const lastTs = session.activeEntries.at(-1)?.timestamp;
+  const startMs = firstTs ? Date.parse(firstTs) : Number.NaN;
+  const endMs = lastTs ? Date.parse(lastTs) : Number.NaN;
+  const durationMs =
+    Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs
+      ? endMs - startMs
+      : undefined;
+
+  if (stepCount === 0 && toolUseCount === 0 && !hasUsage && !durationMs) {
+    return undefined;
+  }
+
+  return {
+    ...(hasUsage
+      ? {
+          usage: {
+            ...(contextTokens !== undefined ? { contextTokens } : {}),
+            inputOther,
+            inputCacheRead,
+            output,
+            totalTokens,
+          },
+        }
+      : {}),
+    ...(toolUseCount > 0 ? { toolUseCount } : {}),
+    ...(stepCount > 0 ? { stepCount } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+  };
+}
+
+const UPLOAD_MARKER_LINE = "User uploaded files:";
+const UPLOAD_LINE_PATTERN = /^(- .+? \([^,]+, [^)]+\): )(.+)$/;
+
+/**
+ * agy's `ForkConversation` string-replaces the source conversation UUID with
+ * the new conversation UUID across the copied transcript (to migrate its own
+ * `brain/<id>/...` paths). That also rewrites Yep's `User uploaded files:`
+ * paths to point at the forked session's upload folder even though the files
+ * remain in the originating session's folder.
+ *
+ * Restore any missing current-session upload manifest path back to the session
+ * directory where the file actually lives (preferring recorded fork ancestors,
+ * then falling back to sibling session folders in the same project for forks
+ * created outside Yep).
+ */
+async function repairForkedUploadPaths(
+  session: PiSessionContent,
+  sessionId: string,
+  projectId: UrlProjectId,
+  ancestors: readonly string[],
+  uploadsDir: string,
+): Promise<void> {
+  const fileExistsCache = new Map<string, boolean>();
+  const projectSessionsCache = new Map<string, string[]>();
+  const entries = new Set<PiSessionEntry>([
+    ...session.entries,
+    ...session.activeEntries,
+  ]);
+
+  for (const entry of entries) {
+    if (!isAgyMessageEntry(entry) || entry.message.role !== "user") continue;
+    const content = entry.message.content;
+    if (typeof content === "string") {
+      if (!content.includes(UPLOAD_MARKER_LINE)) continue;
+      entry.message.content = await repairForkedUploadManifestText(
+        content,
+        sessionId,
+        projectId,
+        ancestors,
+        uploadsDir,
+        fileExistsCache,
+        projectSessionsCache,
+      );
+      continue;
+    }
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      if (
+        block?.type !== "text" ||
+        typeof block.text !== "string" ||
+        !block.text.includes(UPLOAD_MARKER_LINE)
+      ) {
+        continue;
+      }
+      block.text = await repairForkedUploadManifestText(
+        block.text,
+        sessionId,
+        projectId,
+        ancestors,
+        uploadsDir,
+        fileExistsCache,
+        projectSessionsCache,
+      );
+    }
+  }
+}
+
+async function repairForkedUploadManifestText(
+  text: string,
+  sessionId: string,
+  projectId: UrlProjectId,
+  ancestors: readonly string[],
+  uploadsDir: string,
+  fileExistsCache: Map<string, boolean>,
+  projectSessionsCache: Map<string, string[]>,
+): Promise<string> {
+  const lines = text.split("\n");
+  let changed = false;
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const isMarker =
+      lines[index] === UPLOAD_MARKER_LINE &&
+      (index === 0 || lines[index - 1] === "");
+    if (!isMarker) continue;
+
+    let next = index + 1;
+    while (next < lines.length) {
+      const line = lines[next];
+      const match = line?.match(UPLOAD_LINE_PATTERN);
+      if (!match) break;
+
+      const prefix = match[1] ?? "";
+      const rawPath = match[2] ?? "";
+      const directLocation = parseManagedUploadRef(rawPath);
+      const legacyRef = directLocation
+        ? null
+        : managedUploadRefFromLegacyPath(rawPath);
+      const location =
+        directLocation ?? (legacyRef ? parseManagedUploadRef(legacyRef) : null);
+
+      if (
+        location?.projectId === projectId &&
+        location.sessionId === sessionId
+      ) {
+        const ownerSessionId = await resolveUploadOwnerSession(
+          uploadsDir,
+          location.projectId,
+          sessionId,
+          location.fileName,
+          ancestors,
+          fileExistsCache,
+          projectSessionsCache,
+        );
+        if (ownerSessionId) {
+          const repairedPath = directLocation
+            ? managedUploadRef({
+                projectId: location.projectId,
+                sessionId: ownerSessionId,
+                fileName: location.fileName,
+              })
+            : replaceLegacyUploadSessionId(
+                rawPath,
+                sessionId,
+                ownerSessionId,
+                location.fileName,
+              );
+          if (repairedPath !== rawPath) {
+            lines[next] = `${prefix}${repairedPath}`;
+            changed = true;
+          }
+        }
+      }
+
+      next += 1;
+    }
+    index = next - 1;
+  }
+
+  return changed ? lines.join("\n") : text;
+}
+
+async function resolveUploadOwnerSession(
+  uploadsDir: string,
+  projectId: string,
+  sessionId: string,
+  fileName: string,
+  ancestors: readonly string[],
+  fileExistsCache: Map<string, boolean>,
+  projectSessionsCache: Map<string, string[]>,
+): Promise<string | null> {
+  if (
+    await isManagedUploadFile(
+      uploadsDir,
+      projectId,
+      sessionId,
+      fileName,
+      fileExistsCache,
+    )
+  ) {
+    return null;
+  }
+
+  for (const ancestorId of ancestors) {
+    if (
+      await isManagedUploadFile(
+        uploadsDir,
+        projectId,
+        ancestorId,
+        fileName,
+        fileExistsCache,
+      )
+    ) {
+      return ancestorId;
+    }
+  }
+
+  if (!isUrlProjectId(projectId)) return null;
+  let siblingSessions = projectSessionsCache.get(projectId);
+  if (!siblingSessions) {
+    siblingSessions = await readdir(join(uploadsDir, projectId), {
+      withFileTypes: true,
+    })
+      .then((entries) =>
+        entries
+          .filter(
+            (entry) => entry.isDirectory() && isSafeUploadSessionId(entry.name),
+          )
+          .map((entry) => entry.name),
+      )
+      .catch(() => []);
+    projectSessionsCache.set(projectId, siblingSessions);
+  }
+
+  const checked = new Set<string>([sessionId, ...ancestors]);
+  for (const candidateId of siblingSessions) {
+    if (checked.has(candidateId)) continue;
+    if (
+      await isManagedUploadFile(
+        uploadsDir,
+        projectId,
+        candidateId,
+        fileName,
+        fileExistsCache,
+      )
+    ) {
+      return candidateId;
+    }
+  }
+  return null;
+}
+
+async function isManagedUploadFile(
+  uploadsDir: string,
+  projectId: string,
+  sessionId: string,
+  fileName: string,
+  cache: Map<string, boolean>,
+): Promise<boolean> {
+  if (
+    !isUrlProjectId(projectId) ||
+    !isSafeUploadSessionId(sessionId) ||
+    !isSafeManagedUploadFileName(fileName)
+  ) {
+    return false;
+  }
+  const key = `${projectId}/${sessionId}/${fileName}`;
+  const cached = cache.get(key);
+  if (cached !== undefined) return cached;
+  const stats = await lstat(
+    join(uploadsDir, projectId, sessionId, fileName),
+  ).catch(() => null);
+  const exists = Boolean(stats?.isFile() && !stats.isSymbolicLink());
+  cache.set(key, exists);
+  return exists;
+}
+
+function replaceLegacyUploadSessionId(
+  rawPath: string,
+  expectedSessionId: string,
+  ownerSessionId: string,
+  fileName: string,
+): string {
+  const slashSuffix = `/${expectedSessionId}/${fileName}`;
+  if (rawPath.endsWith(slashSuffix)) {
+    return `${rawPath.slice(0, -slashSuffix.length)}/${ownerSessionId}/${fileName}`;
+  }
+  const backslashSuffix = `\\${expectedSessionId}\\${fileName}`;
+  if (rawPath.endsWith(backslashSuffix)) {
+    return `${rawPath.slice(0, -backslashSuffix.length)}\\${ownerSessionId}\\${fileName}`;
+  }
+  return rawPath;
 }
 
 function isAgyMessageEntry(entry: PiSessionEntry): entry is PiMessageEntry {

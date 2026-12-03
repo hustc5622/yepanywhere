@@ -10,13 +10,18 @@ import {
   type SessionDisplayToolStep,
   type SessionDisplayTurnStatus,
   type SessionDisplayView,
+  formatAgyModelLabel,
 } from "@yep-anywhere/shared";
 import { renderSafeMarkdown } from "../augments/safe-markdown.js";
 import { isCodexAgentWaitTool } from "../codex/agent-wait.js";
 import { normalizeCodexToolInvocation } from "../codex/normalization.js";
 import {
+  type ToolArtifactInfo,
+  type ToolSwarmInfo,
   buildSessionDisplayProjection,
+  extractToolArtifactInfo,
   extractToolPaths,
+  extractToolSwarmInfo,
   getCodexSubagentOperation,
   isCheckTool,
 } from "../sessions/display-projection.js";
@@ -209,9 +214,72 @@ function readCursorThinkingPlacement(
   };
 }
 
-function toolSummary(input: unknown): string {
+function compactOneLine(value: string, maxLen = 120): string {
+  const flat = value.replace(/\s+/gu, " ").trim();
+  return flat.length > maxLen
+    ? `${flat.slice(0, maxLen - 1).trimEnd()}…`
+    : flat;
+}
+
+function toolSummary(input: unknown, toolName?: string): string {
   const args = record(input);
   if (!args) return typeof input === "string" ? input.slice(0, 1_024) : "";
+
+  if (toolName === "swarm") {
+    const action = string(args.action) ?? "";
+    const name = string(args.name);
+    const model = string(args.model);
+    const modelLabel = formatAgyModelLabel(model) ?? model;
+    if (action === "add") {
+      return `add ${name ? `@${name}` : "worker"}${modelLabel ? ` (${modelLabel})` : ""}`.slice(
+        0,
+        1_024,
+      );
+    }
+    if (action === "kill") {
+      return `kill ${name ? `@${name}` : ""}`.trim().slice(0, 1_024);
+    }
+    if (action === "model") {
+      return `model ${name ? `@${name} → ` : ""}${modelLabel ?? ""}`
+        .trim()
+        .slice(0, 1_024);
+    }
+    if (action === "title") {
+      const title = string(args.title);
+      return title ? `title "${compactOneLine(title, 80)}"` : "title";
+    }
+    if (action === "channel") {
+      const op = string(args.op) ?? "";
+      const ch = string(args.channel);
+      return `channel ${op}${ch ? ` #${ch}` : ""}`.trim().slice(0, 1_024);
+    }
+    if (action) return action.slice(0, 1_024);
+  } else if (toolName === "post_message") {
+    const channel = string(args.channel);
+    const text = string(args.text) ?? "";
+    const prefix = channel && channel !== "main" ? `#${channel} ` : "";
+    return `${prefix}${compactOneLine(text, 140)}`.trim().slice(0, 1_024);
+  } else if (toolName === "read_board") {
+    const channel = string(args.channel);
+    const since =
+      typeof args.since === "number" && Number.isFinite(args.since)
+        ? `since #${args.since}`
+        : "";
+    return `${channel ? `#${channel} ` : ""}${since}`.trim() || "board";
+  } else if (toolName === "swarm_wait") {
+    return typeof args.since === "number" && Number.isFinite(args.since)
+      ? `since #${args.since}`
+      : "board";
+  } else if (toolName === "agy_send_message") {
+    const recipient = string(args.recipient) ?? string(args.Recipient) ?? "";
+    const msg = string(args.message) ?? string(args.Message) ?? "";
+    return `${recipient ? `→ ${recipient}: ` : ""}${compactOneLine(msg, 120)}`
+      .trim()
+      .slice(0, 1_024);
+  } else if (toolName === "agy_manage_subagents") {
+    return (string(args.action) ?? string(args.Action) ?? "").slice(0, 1_024);
+  }
+
   for (const key of [
     "command",
     "cmd",
@@ -240,6 +308,32 @@ export class SessionDisplayReducer {
   private renderedNodes = new WeakMap<SessionDisplayNode, SessionDisplayNode>();
   private nodeIndices = new Map<string, number>();
   private groups = new Map<string, Group>();
+  private artifacts = new Map<
+    string,
+    {
+      section: string;
+      filePath: string;
+      calls: Array<{
+        toolId: string;
+        info: ToolArtifactInfo;
+        timestamp?: string;
+        failed?: boolean;
+      }>;
+    }
+  >();
+  private toolArtifacts = new Map<string, string>();
+  private swarmEntry: {
+    id: string;
+    calls: Array<{
+      toolId: string;
+      section: string;
+      info: ToolSwarmInfo;
+      timestamp?: string;
+      failed?: boolean;
+    }>;
+    bumpCount: number;
+  } | null = null;
+  private toolSwarmTracked = new Set<string>();
   readonly tools = new Map<string, DisplayToolRecord>();
   /** Tool records in creation order, used to detect stranded steps. */
   private toolOrder: DisplayToolRecord[] = [];
@@ -312,6 +406,168 @@ export class SessionDisplayReducer {
       const current = this.nodes[cursor];
       if (current) this.nodeIndices.set(current.id, cursor);
     }
+  }
+
+  private removeNode(id: string): void {
+    const index = this.nodeIndices.get(id);
+    if (index === undefined) return;
+    this.nodes.splice(index, 1);
+    this.nodeIndices.delete(id);
+    for (let cursor = index; cursor < this.nodes.length; cursor += 1) {
+      const current = this.nodes[cursor];
+      if (current) this.nodeIndices.set(current.id, cursor);
+    }
+  }
+
+  private putToolSegment(node: SessionDisplayNode, toolId: string): void {
+    const index = this.nodeIndices.get(node.id);
+    if (
+      index === undefined
+        ? node.turnId === this.currentSection
+        : this.nodes[index]?.turnId === node.turnId
+    ) {
+      this.put(node);
+      return;
+    }
+    this.removeNode(node.id);
+    const groupId = this.tools.get(toolId)?.step.groupId;
+    const groupIndex =
+      groupId === undefined ? undefined : this.nodeIndices.get(groupId);
+    if (groupIndex === undefined) this.put(node);
+    else this.insertAt(groupIndex + 1, node);
+  }
+
+  private recordToolArtifact(
+    toolId: string,
+    section: string,
+    info: ToolArtifactInfo,
+    timestamp?: string,
+  ): void {
+    const artifactId = `da2.${Buffer.from(JSON.stringify([section, info.filePath])).toString("base64url")}`;
+    this.toolArtifacts.set(toolId, artifactId);
+    let entry = this.artifacts.get(artifactId);
+    if (!entry) {
+      entry = { section, filePath: info.filePath, calls: [] };
+      this.artifacts.set(artifactId, entry);
+    }
+    const existing = entry.calls.find((call) => call.toolId === toolId);
+    if (existing) {
+      existing.info = info;
+      if (timestamp) existing.timestamp = timestamp;
+    } else {
+      entry.calls.push({ toolId, info, timestamp });
+    }
+    this.syncArtifactNode(artifactId);
+  }
+
+  private syncArtifactNode(artifactId: string): void {
+    const entry = this.artifacts.get(artifactId);
+    if (!entry) return;
+    const active = entry.calls.filter((call) => !call.failed);
+    const first = active[0];
+    if (!first) {
+      this.removeNode(artifactId);
+      return;
+    }
+    let title: string | undefined;
+    let summary: string | undefined;
+    let requestFeedback: boolean | undefined;
+    let timestamp: string | undefined;
+    for (const call of active) {
+      if (call.info.title) title = call.info.title;
+      if (call.info.summary) summary = call.info.summary;
+      if (call.info.requestFeedback !== undefined) {
+        requestFeedback = call.info.requestFeedback;
+      }
+      if (call.timestamp) timestamp = call.timestamp;
+    }
+    const updated = first.info.updated === true;
+    this.putToolSegment(
+      {
+        type: "segment",
+        id: artifactId,
+        turnId: entry.section,
+        segment: {
+          type: "artifact",
+          id: artifactId,
+          filePath: entry.filePath,
+          ...(title ? { title } : {}),
+          ...(summary ? { summary } : {}),
+          ...(updated ? { updated: true } : {}),
+          ...(requestFeedback !== undefined ? { requestFeedback } : {}),
+          ...(timestamp ? { timestamp } : {}),
+        },
+      },
+      first.toolId,
+    );
+  }
+
+  private recordToolSwarm(
+    toolId: string,
+    section: string,
+    info: ToolSwarmInfo,
+    timestamp?: string,
+  ): void {
+    if (!this.swarmEntry) {
+      const swarmId = `dsw2.${Buffer.from(JSON.stringify([this.view.sessionId])).toString("base64url")}`;
+      this.swarmEntry = { id: swarmId, calls: [], bumpCount: 0 };
+    }
+    this.toolSwarmTracked.add(toolId);
+    const existing = this.swarmEntry.calls.find(
+      (call) => call.toolId === toolId,
+    );
+    if (existing) {
+      existing.info = info;
+      if (timestamp) existing.timestamp = timestamp;
+    } else {
+      this.swarmEntry.calls.push({ toolId, section, info, timestamp });
+    }
+    this.syncSwarmNode();
+  }
+
+  private syncSwarmNode(): void {
+    const entry = this.swarmEntry;
+    if (!entry) return;
+    const active = entry.calls.filter((call) => !call.failed);
+    const first = active[0];
+    if (!first) {
+      this.removeNode(entry.id);
+      return;
+    }
+    let title: string | undefined;
+    const memberNames: string[] = [];
+    const activeMembers = new Set<string>();
+    let timestamp: string | undefined;
+    for (const call of active) {
+      if (call.info.title) title = call.info.title;
+      if (call.info.memberName) {
+        if (!memberNames.includes(call.info.memberName)) {
+          if (memberNames.length < 64) memberNames.push(call.info.memberName);
+        }
+        activeMembers.add(call.info.memberName);
+      }
+      if (call.info.killedMemberName) {
+        activeMembers.delete(call.info.killedMemberName);
+      }
+      if (call.timestamp) timestamp = call.timestamp;
+    }
+    this.putToolSegment(
+      {
+        type: "segment",
+        id: entry.id,
+        turnId: first.section,
+        segment: {
+          type: "swarm",
+          id: entry.id,
+          ...(title ? { title } : {}),
+          ...(memberNames.length > 0 ? { memberNames } : {}),
+          ...(memberNames.length > 0 ? { active: activeMembers.size > 0 } : {}),
+          version: active.length + entry.bumpCount,
+          ...(timestamp ? { timestamp } : {}),
+        },
+      },
+      first.toolId,
+    );
   }
 
   private cursorTurnEnd(section: string): number | undefined {
@@ -428,6 +684,7 @@ export class SessionDisplayReducer {
           version: tool.step.version + 1,
           status: "unknown",
         };
+        this.updateToolSegments(tool.step.id, true);
         this.releasePreview(tool);
       }
     }
@@ -488,6 +745,7 @@ export class SessionDisplayReducer {
           version: tool.step.version + 1,
           status: status === "interrupted" ? "interrupted" : "unknown",
         };
+        this.updateToolSegments(tool.step.id, true);
       }
     }
     if (runId === this.currentRun) {
@@ -693,7 +951,7 @@ export class SessionDisplayReducer {
     const input = normalized?.input ?? block.input;
     const partial = string(block.partialOutput);
     const summary =
-      input === undefined ? tool.step.summary : toolSummary(input);
+      input === undefined ? tool.step.summary : toolSummary(input, name);
     const completed =
       block.status === "completed" || block.status === "complete";
     const nextStep = {
@@ -724,6 +982,20 @@ export class SessionDisplayReducer {
           )
         : extractToolPaths(input);
       for (const path of paths) tool.paths.add(path);
+      const artifact = extractToolArtifactInfo(input);
+      if (artifact) {
+        const section =
+          this.nodes[this.nodeIndices.get(tool.step.groupId) ?? -1]?.turnId ??
+          this.currentSection;
+        this.recordToolArtifact(tool.step.id, section, artifact, timestamp);
+      }
+    }
+    const swarmInfo = extractToolSwarmInfo(name, input);
+    if (swarmInfo) {
+      const section =
+        this.nodes[this.nodeIndices.get(tool.step.groupId) ?? -1]?.turnId ??
+        this.currentSection;
+      this.recordToolSwarm(tool.step.id, section, swarmInfo, timestamp);
     }
     tool.check ||= isCheckTool(input);
   }
@@ -784,6 +1056,30 @@ export class SessionDisplayReducer {
       nextStep.version++;
     tool.step = nextStep;
     this.releasePreview(tool);
+    this.updateToolSegments(tool.step.id, block.is_error === true);
+  }
+
+  private updateToolSegments(toolId: string, failed: boolean): void {
+    const artifactId = this.toolArtifacts.get(toolId);
+    if (artifactId) {
+      const call = this.artifacts
+        .get(artifactId)
+        ?.calls.find((entry) => entry.toolId === toolId);
+      if (call && call.failed !== failed) {
+        call.failed = failed;
+        this.syncArtifactNode(artifactId);
+      }
+    }
+    if (this.toolSwarmTracked.has(toolId) && this.swarmEntry) {
+      const call = this.swarmEntry.calls.find(
+        (entry) => entry.toolId === toolId,
+      );
+      if (call) {
+        call.failed = failed;
+      }
+      this.swarmEntry.bumpCount += 1;
+      this.syncSwarmNode();
+    }
   }
 
   private releasePreview(tool: DisplayToolRecord): void {
@@ -1327,6 +1623,7 @@ export class SessionDisplayReducer {
         version: tool.step.version + 1,
         status: "unknown",
       };
+      this.updateToolSegments(tool.step.id, true);
       this.releasePreview(tool);
     }
   }
@@ -1428,6 +1725,8 @@ export class SessionDisplayReducer {
       if (!segment) break;
       if (
         isPinnedSegment(segment) ||
+        segment.type === "artifact" ||
+        segment.type === "swarm" ||
         segment.type === "notice" ||
         segment.type === "thinking" ||
         segment.type === "tool_group" ||
@@ -1473,14 +1772,25 @@ export class SessionDisplayReducer {
     // Visible markers recorded once the answer had begun (a manual compaction
     // between turns, a late warning) keep their source position after it
     // instead of being hoisted above the answer together with the work.
+    // Likewise, artifact/swarm cards emitted after the answer stay after it.
     const afterAnswer = new Set<string>();
+    const afterAnswerCards = new Set<string>();
     for (let index = tailStart + 1; index < block.length; index++) {
       const node = block[index];
-      if (node && !tail.has(node.id) && isPinnedSegment(node.segment))
+      if (!node || tail.has(node.id)) continue;
+      if (isPinnedSegment(node.segment)) {
         afterAnswer.add(node.id);
+      } else if (
+        node.segment.type === "artifact" ||
+        node.segment.type === "swarm"
+      ) {
+        afterAnswerCards.add(node.id);
+      }
     }
     const trailing = (node: SegmentNode) =>
-      tail.has(node.id) || afterAnswer.has(node.id);
+      tail.has(node.id) ||
+      afterAnswer.has(node.id) ||
+      afterAnswerCards.has(node.id);
     let answered = tail.size > 0;
 
     type Part =
@@ -1510,6 +1820,10 @@ export class SessionDisplayReducer {
         close();
         parts.push({ node });
         boundary = segment.timestamp ?? boundary;
+      } else if (segment.type === "artifact" || segment.type === "swarm") {
+        answered = true;
+        if (members.length) held.push(node);
+        else parts.push({ node });
       } else if (isPinnedSegment(segment)) {
         if (members.length) held.push(node);
         else parts.push({ node });

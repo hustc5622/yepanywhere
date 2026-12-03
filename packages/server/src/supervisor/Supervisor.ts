@@ -79,8 +79,10 @@ export function getStaleInTurnThresholdMs(provider: ProviderName): number {
 /**
  * Which launch-time reasoning settings differ between a running process and a
  * request. Only providers that consume them at launch can need a restart: the
- * client always echoes its global thinking level and the session's displayed
- * effort, which for a provider like Cursor never reached the process at all.
+ * client may echo its global Claude thinking/effort setting or a session's
+ * resolved reasoning effort, which must not restart providers that ignore
+ * thinking toggles (e.g. `agy`, `mcode`, `cursor`) or already resolved the
+ * same effort on init.
  */
 function diffReasoningLaunchSettings(
   process: Process,
@@ -90,19 +92,27 @@ function diffReasoningLaunchSettings(
   effortChanged: boolean;
   reasoningEffortChanged: boolean;
 } {
-  if (getProvider(process.provider)?.usesReasoningLaunchSettings === false) {
+  const provider = getProvider(process.provider);
+  if (provider?.usesReasoningLaunchSettings === false) {
     return {
       thinkingChanged: false,
       effortChanged: false,
       reasoningEffortChanged: false,
     };
   }
+  const usesThinkingToggle = provider?.supportsThinkingToggle !== false;
+  const requestedReasoningEffort = modelSettings?.reasoningEffort;
+  const reasoningEffortChanged =
+    requestedReasoningEffort === undefined
+      ? usesThinkingToggle && process.requestedReasoningEffort !== undefined
+      : process.currentReasoningEffort !== requestedReasoningEffort;
   return {
     thinkingChanged:
+      usesThinkingToggle &&
       process.thinking?.type !== (modelSettings?.thinking?.type ?? undefined),
-    effortChanged: process.effort !== modelSettings?.effort,
-    reasoningEffortChanged:
-      process.requestedReasoningEffort !== modelSettings?.reasoningEffort,
+    effortChanged:
+      usesThinkingToggle && process.effort !== modelSettings?.effort,
+    reasoningEffortChanged,
   };
 }
 
@@ -1023,11 +1033,44 @@ export class Supervisor {
           await existingProcess.abort();
           this.unregisterProcess(existingProcess);
         } else {
+          let reuseExisting = true;
           const { thinkingChanged, effortChanged, reasoningEffortChanged } =
             diffReasoningLaunchSettings(existingProcess, modelSettings);
 
           if (thinkingChanged || effortChanged || reasoningEffortChanged) {
             if (
+              reasoningEffortChanged &&
+              !thinkingChanged &&
+              !effortChanged &&
+              existingProcess.supportsReasoningEffortChange &&
+              modelSettings?.reasoningEffort
+            ) {
+              try {
+                const applied = await existingProcess.setReasoningEffort(
+                  modelSettings.reasoningEffort,
+                );
+                if (!applied) {
+                  throw new Error(
+                    "Dynamic reasoning effort change unsupported",
+                  );
+                }
+              } catch (err) {
+                const log = getLogger();
+                log.warn(
+                  {
+                    event: "reasoning_effort_change_failed_resume",
+                    sessionId,
+                    processId: existingProcess.id,
+                    provider: existingProcess.provider,
+                    err,
+                  },
+                  "Failed to change reasoning effort dynamically on resume, restarting process",
+                );
+                await existingProcess.abort();
+                this.unregisterProcess(existingProcess);
+                reuseExisting = false;
+              }
+            } else if (
               thinkingChanged &&
               !effortChanged &&
               !reasoningEffortChanged &&
@@ -1063,9 +1106,12 @@ export class Supervisor {
                   event: "thinking_mode_changed_restart",
                   sessionId,
                   processId: existingProcess.id,
+                  provider: existingProcess.provider,
                   oldThinking: existingProcess.thinking?.type,
                   oldEffort: existingProcess.effort,
                   oldReasoningEffort: existingProcess.requestedReasoningEffort,
+                  oldResolvedReasoningEffort:
+                    existingProcess.currentReasoningEffort,
                   newThinking: modelSettings?.thinking?.type,
                   newEffort: modelSettings?.effort,
                   newReasoningEffort: modelSettings?.reasoningEffort,
@@ -1074,24 +1120,27 @@ export class Supervisor {
               );
               await existingProcess.abort();
               this.unregisterProcess(existingProcess);
+              reuseExisting = false;
               // Fall through to start a new session with the updated settings
             }
           }
-          // Update permission mode if specified
-          if (permissionMode) {
-            await existingProcess.syncPermissionMode(permissionMode);
-          }
-          // Queue message to existing process (if we didn't fall through to restart)
-          if (!existingProcess.isTerminated) {
-            if (!message) {
-              return existingProcess;
+          if (reuseExisting) {
+            // Update permission mode if specified
+            if (permissionMode) {
+              await existingProcess.syncPermissionMode(permissionMode);
             }
-            const result = await existingProcess.queueMessage(message);
-            if (result.success) {
-              return existingProcess;
+            // Queue message to existing process (if we didn't fall through to restart)
+            if (!existingProcess.isTerminated) {
+              if (!message) {
+                return existingProcess;
+              }
+              const result = await existingProcess.queueMessage(message);
+              if (result.success) {
+                return existingProcess;
+              }
+              // Failed to queue - process likely terminated, clean up and start fresh
+              this.unregisterProcess(existingProcess);
             }
-            // Failed to queue - process likely terminated, clean up and start fresh
-            this.unregisterProcess(existingProcess);
           }
         }
       }
@@ -1289,7 +1338,32 @@ export class Supervisor {
       diffReasoningLaunchSettings(process, modelSettings);
 
     if (thinkingChanged || effortChanged || reasoningEffortChanged) {
+      let handledDynamically = false;
       if (
+        reasoningEffortChanged &&
+        !thinkingChanged &&
+        !effortChanged &&
+        process.supportsReasoningEffortChange &&
+        modelSettings?.reasoningEffort
+      ) {
+        try {
+          handledDynamically = await process.setReasoningEffort(
+            modelSettings.reasoningEffort,
+          );
+        } catch (err) {
+          const log = getLogger();
+          log.warn(
+            {
+              event: "reasoning_effort_change_failed_queue",
+              sessionId,
+              processId: process.id,
+              provider: process.provider,
+              err,
+            },
+            "Failed to change reasoning effort dynamically on queue, restarting process",
+          );
+        }
+      } else if (
         thinkingChanged &&
         !effortChanged &&
         !reasoningEffortChanged &&
@@ -1316,7 +1390,10 @@ export class Supervisor {
             "Failed to change thinking mode dynamically on queue",
           );
         }
-      } else {
+        handledDynamically = true;
+      }
+
+      if (!handledDynamically) {
         // Effort changed or no dynamic support: restart process
         const log = getLogger();
         log.info(
@@ -1324,9 +1401,11 @@ export class Supervisor {
             event: "thinking_mode_changed_queue_restart",
             sessionId,
             processId: process.id,
+            provider: process.provider,
             oldThinking: process.thinking?.type,
             oldEffort: process.effort,
             oldReasoningEffort: process.requestedReasoningEffort,
+            oldResolvedReasoningEffort: process.currentReasoningEffort,
             newThinking: modelSettings?.thinking?.type,
             newEffort: modelSettings?.effort,
             newReasoningEffort: modelSettings?.reasoningEffort,

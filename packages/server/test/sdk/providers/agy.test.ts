@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildAgyModelCatalog,
   parseAgyModelsOutput,
@@ -9,14 +12,21 @@ import {
   planAgyQuestionnaire,
 } from "../../../src/sdk/providers/agy-questions.js";
 import {
+  AgyProvider,
   DEFAULT_AGY_NO_PROXY,
   agySpawnEnv,
   agyToolResultText,
+  convertAgyApproval,
   convertAgyUpdate,
+  fromAgyMode,
   recordAgyToolNames,
   toAgyMode,
 } from "../../../src/sdk/providers/agy.js";
-import { inferAgyNativeToolName } from "../../../src/sessions/agy-tools.js";
+import {
+  canonicalizeAgyToolName,
+  inferAgyNativeToolName,
+  normalizeAgyToolArguments,
+} from "../../../src/sessions/agy-tools.js";
 
 // `agy models` output captured from Antigravity CLI 1.5.16 (Google AI Ultra).
 const MODELS_OUTPUT = [
@@ -113,6 +123,191 @@ describe("agy permission modes", () => {
     const noAuto = ["default", "accept-edits", "plan"];
     expect(toAgyMode("auto", noAuto)).toBe("default");
     expect(toAgyMode("bypassPermissions", noAuto)).toBe("accept-edits");
+  });
+
+  it("treats an empty advertised mode list as unknown rather than disabling auto", () => {
+    expect(toAgyMode("auto", [])).toBe("auto");
+    expect(toAgyMode("bypassPermissions", [])).toBe("auto");
+  });
+
+  it("maps agy native modes back to Yep permission modes while preserving bypassPermissions", () => {
+    expect(fromAgyMode("default", "auto")).toBe("default");
+    expect(fromAgyMode("accept-edits", "default")).toBe("acceptEdits");
+    expect(fromAgyMode("auto", "default")).toBe("auto");
+    expect(fromAgyMode("plan", "default")).toBe("plan");
+    expect(fromAgyMode("auto", "bypassPermissions")).toBe("bypassPermissions");
+    expect(fromAgyMode("accept-edits", "bypassPermissions")).toBe(
+      "bypassPermissions",
+    );
+    expect(fromAgyMode("plan", "bypassPermissions")).toBe("plan");
+  });
+
+  it("syncs Antigravity mode changes during and after a prompt and routes edit_file approvals", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agy-mode-sync-"));
+    const agyPath = join(dir, "agy");
+    const modeLogPath = join(dir, "modes.log");
+    const fakeAgy = String.raw`#!/usr/bin/env node
+const fs = require("node:fs");
+const sid = "mode-sync-session";
+const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
+let buf = "";
+process.stdin.on("data", (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf("\n")) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.id === undefined) continue;
+    if (msg.method === "initialize") {
+      send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    } else if (msg.method === "session/new") {
+      send({
+        id: msg.id,
+        result: {
+          sessionId: sid,
+          modes: {
+            currentModeId: "default",
+            availableModes: [
+              { id: "default", name: "Default" },
+              { id: "accept-edits", name: "Accept edits" },
+              { id: "auto", name: "Auto" },
+              { id: "plan", name: "Plan" },
+            ],
+          },
+        },
+      });
+    } else if (msg.method === "session/set_mode") {
+      fs.appendFileSync(${JSON.stringify(modeLogPath)}, msg.params.modeId + "\n");
+      send({ id: msg.id, result: {} });
+    } else if (msg.method === "session/prompt") {
+      // Simulate agy leaving plan mode on its own and asking permission for edit_file.
+      send({
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "current_mode_update", currentModeId: "default" },
+        },
+      });
+      send({
+        id: 9001,
+        method: "session/request_permission",
+        params: {
+          sessionId: sid,
+          toolCall: {
+            toolCallId: "call_edit_1",
+            name: "edit_file",
+            kind: "edit",
+            title: "Edit foo.ts",
+            rawInput: { Path: "/w/foo.ts", Target: "old", Replacement: "new" },
+          },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        },
+      });
+      // Wait for permission response before completing the turn.
+      process._pendingPromptId = msg.id;
+    } else if (msg.id === 9001 && process._pendingPromptId !== undefined) {
+      const promptId = process._pendingPromptId;
+      process._pendingPromptId = undefined;
+      send({ id: promptId, result: { stopReason: "end_turn" } });
+      setTimeout(() => send({
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "current_mode_update", currentModeId: "accept-edits" },
+        },
+      }), 200);
+    } else {
+      send({ id: msg.id, result: {} });
+    }
+  }
+});
+`;
+    await writeFile(agyPath, fakeAgy);
+    await chmod(agyPath, 0o755);
+
+    const approvals: Array<{
+      toolName: string;
+      input: unknown;
+      respectProviderDecision?: boolean;
+    }> = [];
+    const provider = new AgyProvider({ agyPath, dataDir: dir });
+    const session = await provider.startSession({
+      cwd: dir,
+      permissionMode: "plan",
+      onToolApproval: async (toolName, input, opts) => {
+        approvals.push({
+          toolName,
+          input,
+          respectProviderDecision: opts.respectProviderDecision,
+        });
+        return { behavior: "allow" };
+      },
+    });
+    const seen: unknown[] = [];
+    const drain = (async () => {
+      for await (const msg of session.iterator) {
+        seen.push(msg);
+      }
+    })();
+
+    try {
+      session.queue.push({ text: "plan and edit", uuid: "u1" });
+      await vi.waitFor(
+        () => {
+          expect(
+            seen.some((m) => (m as { type?: string }).type === "result"),
+          ).toBe(true);
+        },
+        { timeout: 10_000 },
+      );
+
+      expect(approvals).toEqual([
+        {
+          toolName: "Edit",
+          input: expect.objectContaining({
+            file_path: "/w/foo.ts",
+            old_string: "old",
+            new_string: "new",
+          }),
+          respectProviderDecision: true,
+        },
+      ]);
+
+      await vi.waitFor(
+        () =>
+          expect(seen).toContainEqual(
+            expect.objectContaining({
+              type: "system",
+              subtype: "mode_change",
+              permissionMode: "acceptEdits",
+            }),
+          ),
+        { timeout: 10_000 },
+      );
+      expect(seen).not.toContainEqual(
+        expect.objectContaining({
+          type: "system",
+          subtype: "turn_started",
+          origin: "agent",
+        }),
+      );
+      // The mode change received while idle must also update the ACP cache.
+      await session.setPermissionMode?.("plan");
+      const { readFile } = await import("node:fs/promises");
+      const appliedModes = (await readFile(modeLogPath, "utf8"))
+        .trim()
+        .split("\n");
+      expect(appliedModes).toEqual(["plan", "plan"]);
+    } finally {
+      session.abort();
+      await drain;
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -267,6 +462,27 @@ describe("agy ACP update conversion", () => {
       }),
     ).toBe("ok");
   });
+
+  it("serializes structured JSON object rawOutput for swarm and board tools", () => {
+    expect(
+      agyToolResultText({
+        rawOutput: {
+          status: "added",
+          name: "w-carbon",
+          model: "gemini-4-carbon-low",
+          conversation_id: "329654ba-64cf-4fea-95b3-44721d1c6005",
+        },
+        content: [],
+      }),
+    ).toBe(
+      JSON.stringify({
+        status: "added",
+        name: "w-carbon",
+        model: "gemini-4-carbon-low",
+        conversation_id: "329654ba-64cf-4fea-95b3-44721d1c6005",
+      }),
+    );
+  });
 });
 
 describe("agy vendor tool names", () => {
@@ -342,6 +558,99 @@ describe("agy vendor tool names", () => {
         rawInput: { TargetFile: "/a", TargetContent: "x" },
       }),
     ).toBe("replace_file_content");
+    expect(
+      inferAgyNativeToolName({
+        kind: "edit",
+        rawInput: { Path: "/a", Target: "old", Replacement: "" },
+      }),
+    ).toBe("edit_file");
+    expect(canonicalizeAgyToolName("edit_file")).toBe("Edit");
+    expect(
+      normalizeAgyToolArguments("edit_file", {
+        Path: "/w/foo.ts",
+        Target: "before",
+        Replacement: "after",
+      }),
+    ).toMatchObject({
+      file_path: "/w/foo.ts",
+      old_string: "before",
+      new_string: "after",
+    });
+    expect(
+      inferAgyNativeToolName({
+        rawInput: { steps: [{ title: "Run checks", status: "in_progress" }] },
+      }),
+    ).toBe("update_steps");
+    expect(
+      inferAgyNativeToolName({
+        rawInput: {
+          action: "add",
+          name: "w-carbon",
+          model: "gemini-4-carbon-low",
+          brief: "Compute 17*23",
+        },
+      }),
+    ).toBe("swarm");
+    expect(inferAgyNativeToolName({ rawInput: { since: 0 } })).toBe(
+      "read_board",
+    );
+    expect(
+      inferAgyNativeToolName({ rawInput: { since: 2, mentions_only: true } }),
+    ).toBe("swarm_wait");
+    expect(
+      inferAgyNativeToolName({
+        rawInput: { text: "@coordinator [done] ok", channel: "main" },
+      }),
+    ).toBe("post_message");
+    expect(
+      inferAgyNativeToolName({
+        rawInput: { Recipient: "conv-1", Message: "continue" },
+      }),
+    ).toBe("send_message");
+    expect(canonicalizeAgyToolName("send_message")).toBe("agy_send_message");
+    expect(canonicalizeAgyToolName("manage_subagents")).toBe(
+      "agy_manage_subagents",
+    );
+    expect(
+      normalizeAgyToolArguments("invoke_subagent", {
+        TypeName: "research",
+        Role: "Verifier",
+        Prompt: "Check tests",
+        Model: "pro",
+      }),
+    ).toMatchObject({
+      description: "Verifier",
+      subagent_type: "research",
+      prompt: "Check tests",
+      model: "pro",
+    });
+  });
+
+  it("maps persistent approve_always decisions to allow_always options", () => {
+    const request = {
+      sessionId: "s1",
+      toolCall: { toolCallId: "call_1", title: "git grep foo" },
+      options: [
+        { optionId: "once", name: "Allow once", kind: "allow_once" },
+        { optionId: "always", name: "Always allow", kind: "allow_always" },
+        { optionId: "reject", name: "Deny", kind: "reject_once" },
+      ],
+    } as never;
+
+    expect(
+      convertAgyApproval(
+        { behavior: "allow", providerDecision: "approve_always" },
+        request,
+      ),
+    ).toEqual({ outcome: { outcome: "selected", optionId: "always" } });
+
+    expect(convertAgyApproval({ behavior: "allow" }, request)).toEqual({
+      outcome: { outcome: "selected", optionId: "once" },
+    });
+
+    expect(
+      convertAgyApproval({ behavior: "deny", message: "no" }, request),
+    ).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
   });
 });
 

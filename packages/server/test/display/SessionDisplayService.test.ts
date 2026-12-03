@@ -75,6 +75,61 @@ function fixture(
   };
 }
 describe("SessionDisplayService", () => {
+  it("projects live Antigravity swarm calls and report metadata from the compact overlay", async () => {
+    const { service, source, push } = fixture();
+    source.read.mockResolvedValue({
+      ...(await source.read()),
+      provider: "agy",
+    });
+    await service.subscribe(selection, vi.fn());
+    push("message", {
+      type: "assistant",
+      uuid: "live-agy-tools",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "tool_use",
+            id: "swarm",
+            name: "swarm",
+            input: { action: "add", name: "reviewer" },
+          },
+          {
+            type: "tool_use",
+            id: "report",
+            name: "Write",
+            input: {
+              Path: "/tmp/report.md",
+              Content: "# Review findings\n\nRaw report body",
+              ArtifactMetadata: { UserFacing: true, Summary: "Two findings" },
+            },
+          },
+        ],
+      },
+    });
+
+    const snapshot = await service.snapshot(selection);
+    expect(snapshot.nodes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          segment: expect.objectContaining({
+            type: "swarm",
+            memberNames: ["reviewer"],
+          }),
+        }),
+        expect.objectContaining({
+          segment: expect.objectContaining({
+            type: "artifact",
+            filePath: "/tmp/report.md",
+            title: "Review findings",
+            summary: "Two findings",
+          }),
+        }),
+      ]),
+    );
+    expect(JSON.stringify(snapshot)).not.toContain("Raw report body");
+  });
+
   it("streams and replays Cursor context snapshots even when only usage changes", async () => {
     vi.useFakeTimers();
     const { service, source } = fixture(1_000);
@@ -3067,6 +3122,108 @@ describe("SessionDisplayService", () => {
     await expect(
       service.process(selection, "process:missing:0"),
     ).rejects.toThrow("Display process not found");
+  });
+
+  it("replaces an empty live ACP tool_result with persisted transcript detail once available", async () => {
+    const { service, source, push } = fixture(60_000);
+    source.read.mockResolvedValue({
+      provider: "agy",
+      messages: [
+        {
+          uuid: "u-1",
+          type: "user",
+          message: { role: "user", content: "Read Supervisor.ts" },
+        },
+      ] as Message[],
+      activity: "running",
+      stamp: "1",
+    });
+    await service.subscribe(selection, () => {});
+
+    push("message", {
+      uuid: "live-use",
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "tool_use",
+            id: "call_34",
+            name: "Read",
+            input: {
+              file_path: "/repo/Supervisor.ts",
+              offset: 1400,
+              limit: 61,
+            },
+          },
+        ],
+      },
+    });
+    push("message", {
+      uuid: "live-empty-result",
+      type: "user",
+      message: {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "call_34",
+            content: "",
+          },
+        ],
+      },
+    });
+
+    source.detail.mockResolvedValueOnce([
+      {
+        uuid: "agy-session-step-31",
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "call_34",
+              name: "Read",
+              input: {
+                file_path: "/repo/Supervisor.ts",
+                offset: 1400,
+                limit: 61,
+              },
+            },
+          ],
+        },
+      } as Message,
+      {
+        uuid: "agy-session-step-34",
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "call_34",
+              content:
+                "Showing lines 1400-1401 of 2520\n1400: line a\n1401: line b",
+            },
+          ],
+        },
+      } as Message,
+    ]);
+
+    const toolId = displayToolId("session", "call_34");
+    const firstRead = await service.detail(selection, toolId);
+    expect(source.detail).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(firstRead.messages)).toContain(
+      "Showing lines 1400-1401 of 2520",
+    );
+
+    // Subsequent detail lookups hit the refreshed in-memory detail cache.
+    const secondRead = await service.detail(selection, toolId);
+    expect(source.detail).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(secondRead.messages)).toContain(
+      "Showing lines 1400-1401 of 2520",
+    );
   });
 });
 

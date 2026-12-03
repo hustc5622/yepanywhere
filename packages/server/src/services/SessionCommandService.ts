@@ -66,6 +66,7 @@ import {
   CodexModelSourceError,
   getCodexModelSourceRegistry,
 } from "../sdk/providers/codex-model-sources.js";
+import { getProvider } from "../sdk/providers/index.js";
 import {
   isProviderEnabled,
   isRetiredProviderName,
@@ -1303,6 +1304,8 @@ export class SessionCommandService {
       "Session resume requested",
     );
 
+    const providerSupportsThinkingToggle =
+      getProvider(providerName)?.supportsThinkingToggle !== false;
     const providerRestoresReasoningEffort =
       providerName === "codex" || providerName === "pi";
     const resumeReasoningEffort =
@@ -1313,13 +1316,15 @@ export class SessionCommandService {
     // Pi applies `thinking` on every start; message-free restores carry no
     // client thinking option, so keep the session's recorded level instead of
     // writing "off" (which Pi clamps to "minimal") into its history.
-    const resumeThinking =
-      thinking ??
-      (providerName === "pi" && pinsRecordedModel
-        ? resumeReasoningEffort === "off"
-          ? ({ type: "disabled" } as const)
-          : ({ type: "adaptive" } as const)
-        : undefined);
+    const resumeThinking = !providerSupportsThinkingToggle
+      ? undefined
+      : (thinking ??
+        (providerName === "pi" && pinsRecordedModel
+          ? resumeReasoningEffort === "off"
+            ? ({ type: "disabled" } as const)
+            : ({ type: "adaptive" } as const)
+          : undefined));
+    const resumeEffort = providerSupportsThinkingToggle ? effort : undefined;
     const resumeServiceTier = this.resolveCodexServiceTier(
       sessionId,
       providerName,
@@ -1394,7 +1399,7 @@ export class SessionCommandService {
       modelSettings: {
         model,
         thinking: resumeThinking,
-        effort,
+        effort: resumeEffort,
         reasoningEffort: normalizeReasoningEffortForProvider(
           providerName,
           resumeReasoningEffort,
@@ -2047,6 +2052,10 @@ export class SessionCommandService {
     }
 
     const providerName = metadataProvider ?? body.provider ?? process.provider;
+    const providerSupportsThinkingToggle =
+      getProvider(providerName)?.supportsThinkingToggle !== false;
+    const queueThinking = providerSupportsThinkingToggle ? thinking : undefined;
+    const queueEffort = providerSupportsThinkingToggle ? effort : undefined;
     const model =
       body.model === undefined
         ? process.model
@@ -2078,8 +2087,8 @@ export class SessionCommandService {
         feishuMcpConfig: input.origin?.feishuMcpConfig,
         codexEventAccountId: input.origin?.codexEventAccountId,
         model,
-        thinking,
-        effort,
+        thinking: queueThinking,
+        effort: queueEffort,
         reasoningEffort:
           parsedReasoningEffort.reasoningEffort !== undefined
             ? normalizeReasoningEffortForProvider(
@@ -2137,7 +2146,10 @@ export class SessionCommandService {
       });
     }
 
-    await this.persistPermissionMode(sessionId, effectivePermissionMode);
+    await this.persistPermissionMode(
+      sessionId,
+      result.process.permissionMode ?? effectivePermissionMode,
+    );
     this.recordGatewayContextWindowOverride({
       provider: providerName,
       model: llmGatewayConfig?.model ?? model,
@@ -2607,6 +2619,8 @@ export class SessionCommandService {
       };
     }
 
+    const providerSupportsThinkingToggle =
+      getProvider(provider)?.supportsThinkingToggle !== false;
     return {
       ok: true,
       executor: parsedExecutor.executor,
@@ -2618,8 +2632,8 @@ export class SessionCommandService {
       llmGatewayKeyId: parsedLlmGatewayKeyId.llmGatewayKeyId,
       modelSettings: {
         model,
-        thinking,
-        effort,
+        thinking: providerSupportsThinkingToggle ? thinking : undefined,
+        effort: providerSupportsThinkingToggle ? effort : undefined,
         reasoningEffort: normalizeReasoningEffortForProvider(
           provider,
           parsedReasoningEffort.reasoningEffort,

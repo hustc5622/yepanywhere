@@ -27,7 +27,6 @@ import { basename, delimiter, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import type {
-  ClientCapabilities,
   ContentBlock,
   CreateElicitationRequest,
   CreateElicitationResponse,
@@ -46,6 +45,7 @@ import {
   readAgyTranscriptTail,
   resolveAgyDataDir,
 } from "../../sessions/agy-store.js";
+import { hasActiveAgySwarmWorkersSync } from "../../sessions/agy-swarm.js";
 import {
   canonicalizeAgyToolName,
   normalizeAgyToolArguments,
@@ -65,6 +65,7 @@ import type {
 import { ACPClient } from "./acp/client.js";
 import {
   AGY_AUTH_REQUIRED_MESSAGE,
+  AGY_CLIENT_CAPABILITIES,
   agyNativeToolName,
   agyToolRawInput,
   agyToolResultText,
@@ -82,6 +83,7 @@ import {
   parseAgyModelsOutput,
 } from "./agy-models.js";
 import { ensureAgySplitProxy, getAgyUpstreamFailure } from "./agy-network.js";
+import { claimWarmAgyClient } from "./agy-prepare.js";
 import {
   buildAgyElicitationContent,
   planAgyQuestionnaire,
@@ -102,16 +104,6 @@ export {
 
 const execFileAsync = promisify(execFile);
 const log = getLogger();
-
-/**
- * Form elicitation lets `ask_question` reach Yep as a questionnaire instead
- * of being printed and ending the turn.
- */
-const AGY_CLIENT_CAPABILITIES = {
-  fs: { readTextFile: false, writeTextFile: false },
-  terminal: false,
-  elicitation: { form: {} },
-} as unknown as ClientCapabilities;
 
 const MODEL_CATALOG_TTL_MS = 10 * 60_000;
 const AUTH_OK_TTL_MS = 5 * 60_000;
@@ -140,7 +132,8 @@ export function toAgyMode(
   mode: PermissionMode,
   available: readonly string[] | undefined,
 ): AgyModeId {
-  const has = (id: AgyModeId) => !available || available.includes(id);
+  const has = (id: AgyModeId) =>
+    !available || available.length === 0 || available.includes(id);
   switch (mode) {
     case "acceptEdits":
       return "accept-edits";
@@ -152,6 +145,31 @@ export function toAgyMode(
       return has("auto") ? "auto" : "accept-edits";
     default:
       return "default";
+  }
+}
+
+/**
+ * Inverse of {@link toAgyMode} for ACP `current_mode_update` and fallback
+ * resolution, preserving `bypassPermissions` while agy stays in its backing
+ * permissive mode (`auto` or `accept-edits`).
+ */
+export function fromAgyMode(
+  modeId: string,
+  currentMode: PermissionMode,
+): PermissionMode {
+  switch (modeId) {
+    case "accept-edits":
+      return currentMode === "bypassPermissions"
+        ? "bypassPermissions"
+        : "acceptEdits";
+    case "auto":
+      return currentMode === "bypassPermissions" ? "bypassPermissions" : "auto";
+    case "plan":
+      return "plan";
+    case "default":
+      return "default";
+    default:
+      return currentMode;
   }
 }
 
@@ -348,6 +366,9 @@ interface PromptTracker {
 interface AgySessionState {
   sessionId: string | null;
   permissionMode: PermissionMode;
+  permissionModeChanged?: boolean;
+  /** Mode switch currently in flight via `session/set_mode`. */
+  pendingMode?: { target: AgyModeId; effective: PermissionMode };
   /** True while a turn is streaming; steering is only valid then. */
   promptActive: boolean;
   /**
@@ -379,6 +400,19 @@ interface AgySessionState {
   } | null;
   model?: string;
   reasoningEffort?: string;
+}
+
+function takePermissionModeChange(
+  state: AgySessionState,
+): SDKMessage | undefined {
+  if (!state.permissionModeChanged || !state.sessionId) return undefined;
+  state.permissionModeChanged = false;
+  return {
+    type: "system",
+    subtype: "mode_change",
+    session_id: state.sessionId,
+    permissionMode: state.permissionMode,
+  } as SDKMessage;
 }
 
 function trackPrompt(promise: Promise<PromptResponse>): PromptTracker {
@@ -569,12 +603,12 @@ export class AgyProvider implements AgentProvider {
     };
     if (options.initialMessage) queue.push(options.initialMessage);
 
-    const client = new ACPClient();
+    const clientHolder: { client: ACPClient } = { client: new ACPClient() };
     const commands = new AcpCommandTracker("agy", options.cwd);
     // Side conversations run in an `agy acp` of their own (see
     // side-conversations/agy.ts); this process is only read for the model.
     const sideConversations = new SideConversationSession({
-      ready: () => Boolean(state.sessionId && client.isAlive()),
+      ready: () => Boolean(state.sessionId && clientHolder.client.isAlive()),
       parentId: () => state.sessionId ?? "",
       supportsImages: true,
       create: async (context, emit) => {
@@ -583,7 +617,8 @@ export class AgyProvider implements AgentProvider {
         if (!agyPath || !parentSessionId) {
           throw new Error("Antigravity is not ready");
         }
-        const configOptions = client.getSessionConfigOptions(parentSessionId);
+        const configOptions =
+          clientHolder.client.getSessionConfigOptions(parentSessionId);
         return createAgySideConversation({
           agyPath,
           cwd: options.cwd,
@@ -601,7 +636,7 @@ export class AgyProvider implements AgentProvider {
       },
     });
     const runSession = this.runSession(
-      client,
+      clientHolder,
       options,
       queue,
       state,
@@ -633,29 +668,41 @@ export class AgyProvider implements AgentProvider {
         abortController.abort();
         queue.close();
         if (state.sessionId) {
-          void client.cancel(state.sessionId).catch(() => undefined);
+          void clientHolder.client
+            .cancel(state.sessionId)
+            .catch(() => undefined);
         }
-        client.close();
+        clientHolder.client.close();
       },
-      isProcessAlive: () => client.isAlive(),
+      isProcessAlive: () => clientHolder.client.isAlive(),
       // A background command or timer still running will wake agy, which
       // then works without a prompt. Stopping the idle process kills it.
       hasPendingBackgroundWork: () => {
+        if (!clientHolder.client.isAlive()) return false;
         const cutoff = Date.now() - AGY_BACKGROUND_WORK_MAX_AGE_MS;
         for (const startedAt of state.openCalls.values())
-          if (startedAt >= cutoff) return client.isAlive();
+          if (startedAt >= cutoff) return true;
+        if (
+          state.sessionId &&
+          hasActiveAgySwarmWorkersSync(
+            state.sessionId,
+            this.dataDir ?? resolveAgyDataDir(),
+          )
+        ) {
+          return true;
+        }
         // A side conversation is a process of its own; reclaiming this one
         // would throw away the context it is still asking about.
         return sideConversations.isOpen;
       },
       get pid() {
-        return client.pid;
+        return clientHolder.client.pid;
       },
       interrupt: async () => {
         // An agent-initiated turn has no prompt to resolve as cancelled, and
         // agy goes silent once it stops, so end it here.
         if (state.agentTurn && !state.prompt) state.agentTurn.cancelled = true;
-        if (state.sessionId) await client.cancel(state.sessionId);
+        if (state.sessionId) await clientHolder.client.cancel(state.sessionId);
       },
       steer: async (message: UserMessage) => {
         if (!state.sessionId || !state.promptActive) {
@@ -668,18 +715,32 @@ export class AgyProvider implements AgentProvider {
         // A prompt sent while agy works joins the running turn; agy resolves
         // it when that turn ends (also for a turn agy started on its own),
         // so it becomes the owner of the rest of the turn.
-        state.prompt = trackPrompt(client.prompt(state.sessionId, blocks));
+        state.prompt = trackPrompt(
+          clientHolder.client.prompt(state.sessionId, blocks),
+        );
         return { accepted: true };
       },
       setPermissionMode: async (mode) => {
         const sessionId = requireSession();
-        await this.applyPermissionMode(client, sessionId, mode);
-        state.permissionMode = mode;
+        const effective = await this.applyPermissionMode(
+          clientHolder.client,
+          sessionId,
+          mode,
+          state,
+        );
+        state.permissionMode = effective;
+        state.permissionModeChanged = false;
+        return effective;
       },
       setModel: async (model?: string) => {
         if (!model) return;
         const sessionId = requireSession();
-        await this.applyModel(client, sessionId, model, state.reasoningEffort);
+        await this.applyModel(
+          clientHolder.client,
+          sessionId,
+          model,
+          state.reasoningEffort,
+        );
         state.model = model;
       },
       setReasoningEffort: async (effort: string) => {
@@ -687,11 +748,11 @@ export class AgyProvider implements AgentProvider {
         const model =
           state.model ??
           selectAgyConfigValues(
-            client.getSessionConfigOptions(sessionId),
+            clientHolder.client.getSessionConfigOptions(sessionId),
             AGY_MODEL_CONFIG_ID,
           ).current;
         if (!model) throw new Error("Antigravity model is not known yet");
-        await this.applyModel(client, sessionId, model, effort);
+        await this.applyModel(clientHolder.client, sessionId, model, effort);
         state.reasoningEffort = effort;
       },
       supportedModels: () => this.getAvailableModels(),
@@ -703,7 +764,7 @@ export class AgyProvider implements AgentProvider {
   }
 
   private async *runSession(
-    client: ACPClient,
+    clientHolder: { client: ACPClient },
     options: StartSessionOptions,
     queue: MessageQueue,
     state: AgySessionState,
@@ -725,38 +786,85 @@ export class AgyProvider implements AgentProvider {
     let unannouncedForkId: string | undefined;
     /** Wakes the idle loop: agy may have started a turn on its own. */
     let wakeIdle: (() => void) | null = null;
-    client.setSessionUpdateCallback((update) => {
-      // The `/` list arrives right after session/new or resume; it is
-      // metadata, not a transcript row.
-      if (commands?.accept(update)) return;
-      updateQueue.push(update);
-      wakeIdle?.();
-    });
-    client.setPermissionRequestCallback((request) =>
-      this.handlePermissionRequest(request, options, signal, state),
-    );
-    client.setElicitationRequestCallback((request) =>
-      this.handleElicitation(request, options, signal),
-    );
-    client.setExtensionRequestCallback(async () => ({}));
-    client.setRawMessageObserver((frame) =>
-      recordAgyToolNames(frame, state.toolNames),
-    );
+    const attachCallbacks = (target: ACPClient) => {
+      target.setSessionUpdateCallback((update) => {
+        // The `/` list arrives right after session/new or resume; it is
+        // metadata, not a transcript row.
+        if (commands?.accept(update)) return;
+        if (update.update.sessionUpdate === "current_mode_update") {
+          if (
+            update.sessionId !== state.sessionId ||
+            typeof update.update.currentModeId !== "string"
+          )
+            return;
+          if (
+            state.pendingMode &&
+            update.update.currentModeId === state.pendingMode.target
+          ) {
+            state.permissionMode = state.pendingMode.effective;
+            return;
+          }
+          const next = fromAgyMode(
+            update.update.currentModeId,
+            state.permissionMode,
+          );
+          if (next !== state.permissionMode) {
+            // Permission requests can arrive immediately after this notice.
+            state.permissionMode = next;
+            state.permissionModeChanged = true;
+            wakeIdle?.();
+          }
+          return;
+        }
+        updateQueue.push(update);
+        wakeIdle?.();
+      });
+      target.setPermissionRequestCallback((request) =>
+        this.handlePermissionRequest(request, options, signal, state),
+      );
+      target.setElicitationRequestCallback((request) =>
+        this.handleElicitation(request, options, signal),
+      );
+      target.setExtensionRequestCallback(async () => ({}));
+      target.setRawMessageObserver((frame) =>
+        recordAgyToolNames(frame, state.toolNames),
+      );
+    };
 
     try {
-      await client.connect({
-        command: agyPath,
-        args: ["acp"],
-        cwd: options.cwd,
-        env: await agySpawnEnv(agyPath),
-      });
-      await client.initialize(AGY_CLIENT_CAPABILITIES);
+      const warmClient = !this.agyPath
+        ? await claimWarmAgyClient(options.cwd, signal)
+        : null;
+      if (signal.aborted) {
+        warmClient?.close();
+        return;
+      }
+      const connectCold = async (target: ACPClient) => {
+        attachCallbacks(target);
+        const env = await agySpawnEnv(agyPath);
+        signal.throwIfAborted();
+        await target.connect({
+          command: agyPath,
+          args: ["acp"],
+          cwd: options.cwd,
+          env,
+        });
+        await target.initialize(AGY_CLIENT_CAPABILITIES);
+      };
+      let client = warmClient ?? clientHolder.client;
+      clientHolder.client = client;
+      if (warmClient) {
+        attachCallbacks(client);
+      } else {
+        await connectCold(client);
+      }
 
-      let sessionId: string;
       const editFork =
         options.resumeSessionId && options.resumeSessionAt
           ? planAgyEditFork(options.resumeSessionId, options.resumeSessionAt)
           : null;
+      let resumeId =
+        editFork?.kind === "fresh" ? undefined : options.resumeSessionId;
       if (editFork?.kind === "fork") {
         // Source-preserving edit: copy the history before the edited prompt
         // into a new conversation, then continue there.
@@ -769,31 +877,40 @@ export class AgyProvider implements AgentProvider {
           signal,
         });
         unannouncedForkId = forkedSessionId;
-        sessionId = await this.attachSession(
-          client,
-          forkedSessionId,
-          options.cwd,
-        );
+        resumeId = forkedSessionId;
+      }
+      const start = (target: ACPClient) =>
+        resumeId
+          ? this.attachSession(target, resumeId, options.cwd)
+          : target.newSession(options.cwd);
+      let sessionId: string;
+      try {
+        signal.throwIfAborted();
+        sessionId = await start(client);
+      } catch (error) {
+        if (!warmClient || client.isAlive() || signal.aborted) throw error;
+        client.close();
         updateQueue.length = 0;
-      } else if (editFork?.kind === "fresh") {
-        // Editing the first prompt keeps no history.
-        sessionId = await client.newSession(options.cwd);
-      } else if (options.resumeSessionId) {
-        sessionId = await this.attachSession(
-          client,
-          options.resumeSessionId,
-          options.cwd,
-        );
+        client = new ACPClient();
+        clientHolder.client = client;
+        await connectCold(client);
+        sessionId = await start(client);
+      }
+      if (resumeId) {
         // Disk history is the transcript source; never re-stream a replay.
         updateQueue.length = 0;
-      } else {
-        sessionId = await client.newSession(options.cwd);
       }
       state.sessionId = sessionId;
 
       // agy does not restore a conversation's previous model, tier or mode
       // on resume/load; always re-apply Yep's selection.
-      await this.applyPermissionMode(client, sessionId, state.permissionMode);
+      state.permissionMode = await this.applyPermissionMode(
+        client,
+        sessionId,
+        state.permissionMode,
+        state,
+      );
+      state.permissionModeChanged = false;
       const model =
         options.model ??
         selectAgyConfigValues(
@@ -810,11 +927,13 @@ export class AgyProvider implements AgentProvider {
       }
       const configOptions = client.getSessionConfigOptions(sessionId);
       unannouncedForkId = undefined;
+      state.permissionModeChanged = false;
       yield {
         type: "system",
         subtype: "init",
         session_id: sessionId,
         cwd: options.cwd,
+        permissionMode: state.permissionMode,
         model:
           selectAgyConfigValues(configOptions, AGY_MODEL_CONFIG_ID).current ??
           options.model,
@@ -845,6 +964,8 @@ export class AgyProvider implements AgentProvider {
         return message;
       };
       while (!signal.aborted) {
+        const modeChange = takePermissionModeChange(state);
+        if (modeChange) yield modeChange;
         if (!pendingMessage) {
           const next = messages.next();
           pendingMessage = next;
@@ -962,7 +1083,7 @@ export class AgyProvider implements AgentProvider {
       } as SDKMessage;
     } finally {
       queue.close();
-      client.close();
+      clientHolder.client.close();
     }
   }
 
@@ -994,7 +1115,8 @@ export class AgyProvider implements AgentProvider {
     client: ACPClient,
     sessionId: string,
     mode: PermissionMode,
-  ): Promise<void> {
+    state?: AgySessionState,
+  ): Promise<PermissionMode> {
     const modes = client.getSessionModes(sessionId);
     const available = modes?.availableModes.map((entry) => entry.id);
     const target = toAgyMode(mode, available);
@@ -1004,9 +1126,19 @@ export class AgyProvider implements AgentProvider {
         "Antigravity auto mode is unavailable for this account; using default",
       );
     }
-    if (modes?.currentModeId === target) return;
-    await client.setSessionMode(sessionId, target);
-    if (modes) modes.currentModeId = target;
+    const effectiveMode = fromAgyMode(target, mode);
+    if (modes?.currentModeId === target) return effectiveMode;
+    const pending = { target, effective: effectiveMode };
+    if (state) state.pendingMode = pending;
+    try {
+      await client.setSessionMode(sessionId, target);
+      if (modes) modes.currentModeId = target;
+      return effectiveMode;
+    } finally {
+      if (state?.pendingMode === pending) {
+        state.pendingMode = undefined;
+      }
+    }
   }
 
   private async applyModel(
@@ -1070,6 +1202,8 @@ export class AgyProvider implements AgentProvider {
 
     let owner = state.prompt;
     while (!signal.aborted) {
+      const modeChange = takePermissionModeChange(state);
+      if (modeChange) yield modeChange;
       owner = state.prompt;
       if (owner?.done && updateQueue.length === 0) {
         // Stop admitting steers before any await: a later prompt must start
@@ -1312,15 +1446,37 @@ export class AgyProvider implements AgentProvider {
     const nativeName = agyNativeToolName(toolCall, state.toolNames);
     const raw = agyToolRawInput(toolCall);
     const toolName = canonicalizeAgyToolName(nativeName, raw);
+    const hasAllowAlways = request.options.some(
+      (option) => option.kind === "allow_always",
+    );
+    const isEditTool = toolName === "Edit" || toolName === "Write";
+    // Expose ACP `allow_always` when agy offers a persistent rule, and suppress
+    // non-edit persistent buttons when agy only offers `allow_once`; for Edit/
+    // Write without `allow_always`, leave approvalKind unset so ToolApprovalPanel
+    // still offers "Allow and switch to accept edits".
+    const useAcpApprovalKind = hasAllowAlways || !isEditTool;
     const input = {
       ...normalizeAgyToolArguments(nativeName, raw),
       ...(toolCall.locations ? { locations: toolCall.locations } : {}),
+      ...(useAcpApprovalKind
+        ? {
+            approvalKind: "acp_tool_call",
+            acpPermissionOptions: request.options.map(
+              ({ optionId, name, kind }) => ({
+                optionId,
+                name,
+                kind,
+              }),
+            ),
+          }
+        : {}),
     };
     const result = await options.onToolApproval(toolName, input, {
       signal,
+      requestMethod: "session/request_permission",
       respectProviderDecision: state.permissionMode !== "bypassPermissions",
     });
-    return convertApproval(result, request);
+    return convertAgyApproval(result, request);
   }
 
   /** `ask_question` through ACP form elicitation. */
@@ -1424,14 +1580,18 @@ export class AgyProvider implements AgentProvider {
   }
 }
 
-function convertApproval(
+export function convertAgyApproval(
   result: ToolApprovalResult,
   request: RequestPermissionRequest,
 ): RequestPermissionResponse {
   if (result.behavior === "allow") {
+    const preferAlways = result.providerDecision === "approve_always";
+    const primary = preferAlways ? "allow_always" : "allow_once";
     const allow =
-      request.options.find((option) => option.kind === "allow_once") ??
-      request.options.find((option) => option.kind === "allow_always");
+      request.options.find((option) => option.kind === primary) ??
+      (preferAlways
+        ? request.options.find((option) => option.kind === "allow_once")
+        : undefined);
     return allow
       ? { outcome: { outcome: "selected", optionId: allow.optionId } }
       : { outcome: { outcome: "cancelled" } };
