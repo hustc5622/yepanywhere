@@ -5,7 +5,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildAgyModelCatalog,
   parseAgyModelsOutput,
+  parseAgyUserStatusIdentity,
+  parseAgyUserStatusModels,
   resolveAgyModelChoice,
+  splitPersistedAgyModel,
 } from "../../../src/sdk/providers/agy-models.js";
 import {
   buildAgyElicitationContent,
@@ -106,6 +109,69 @@ describe("agy model catalog", () => {
       resolveAgyModelChoice(families, "gpt-oss-120b-medium", "high"),
     ).toEqual({ family: "gpt-oss-120b-medium", tier: "high" });
     expect(resolveAgyModelChoice(families, "unknown", "high")).toBeNull();
+  });
+
+  it("parses models and account identity from Language Server GetUserStatus", () => {
+    const statusBody = {
+      userStatus: {
+        name: "Alice",
+        email: "alice@example.com",
+        userTier: { name: "Google AI Ultra" },
+        cascadeModelConfigData: {
+          clientModelConfigs: [
+            {
+              modelId: "gemini-4-neon-high",
+              label: "Gemini 4 Neon (High)",
+            },
+            {
+              modelId: "gemini-4-neon-low",
+              label: "Gemini 4 Neon (Low)",
+            },
+            {
+              modelId: "gemini-pro-orchestrator-neon",
+              label: "Orchestrator (Neon)",
+            },
+            {
+              // Duplicate and malformed entries are skipped cleanly.
+              modelId: "gemini-4-neon-high",
+              label: "Duplicate",
+            },
+            {
+              modelId: "bad slug!",
+              label: "Invalid",
+            },
+          ],
+        },
+      },
+    };
+    const rows = parseAgyUserStatusModels(statusBody);
+    expect(rows).toEqual([
+      { slug: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+      { slug: "gemini-4-neon-low", label: "Gemini 4 Neon (Low)" },
+      { slug: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)" },
+    ]);
+    const catalog = buildAgyModelCatalog(rows);
+    expect(catalog.map((m) => m.id)).toEqual([
+      "gemini-4-neon",
+      "gemini-pro-orchestrator-neon",
+    ]);
+    expect(parseAgyUserStatusIdentity(statusBody)).toEqual({
+      email: "alice@example.com",
+      name: "Alice",
+      plan: "Google AI Ultra",
+    });
+    expect(
+      parseAgyUserStatusIdentity({
+        userStatus: {
+          email: "pro@example.com",
+          planStatus: { planInfo: { planName: "Pro" } },
+        },
+      }),
+    ).toEqual({
+      email: "pro@example.com",
+      name: null,
+      plan: "Pro",
+    });
   });
 });
 
@@ -576,6 +642,62 @@ describe("agy vendor tool names", () => {
       old_string: "before",
       new_string: "after",
     });
+    expect(
+      normalizeAgyToolArguments("edit_file", {
+        Path: "/w/foo.ts",
+        Edits: [
+          { Target: "oldA", Replacement: "newA" },
+          { Target: "oldB", Replacement: "newB" },
+        ],
+      }),
+    ).toMatchObject({
+      file_path: "/w/foo.ts",
+      old_string: "oldA\n…\noldB",
+      new_string: "newA\n…\nnewB",
+    });
+    expect(splitPersistedAgyModel("gemini-4-neon-high")).toEqual({
+      model: "gemini-4-neon",
+      reasoningEffort: "high",
+    });
+    expect(splitPersistedAgyModel("gpt-oss-120b-medium")).toEqual({
+      model: "gpt-oss-120b-medium",
+    });
+    expect(splitPersistedAgyModel("gemini-pro-orchestrator-neon")).toEqual({
+      model: "gemini-pro-orchestrator-neon",
+    });
+
+    const seen = new Map<string, { name: string; input: string }>();
+    convertAgyUpdate(
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_fast_read",
+        kind: "read",
+        status: "in_progress",
+        rawInput: { Path: "/w/a.ts" },
+      } as never,
+      "s1",
+      seen,
+    );
+    const fastCompleted = convertAgyUpdate(
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_fast_read",
+        status: "completed",
+        rawOutput: "",
+      } as never,
+      "s1",
+      seen,
+      undefined,
+      Date.now() - 5,
+    );
+    const resultBlock = (
+      fastCompleted[0] as {
+        message?: { content?: Array<{ durationMs?: number }> };
+      }
+    )?.message?.content?.[0];
+    expect(typeof resultBlock?.durationMs).toBe("number");
+    expect(resultBlock?.durationMs).toBeGreaterThanOrEqual(0);
+
     expect(
       inferAgyNativeToolName({
         rawInput: { steps: [{ title: "Run checks", status: "in_progress" }] },

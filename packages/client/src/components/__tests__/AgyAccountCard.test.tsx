@@ -209,4 +209,100 @@ describe("AgyAccountCard", () => {
     await screen.findByText("Not signed in");
     expect(api.getAgyUsage).not.toHaveBeenCalled();
   });
+
+  it("hides epoch-zero and unused-window reset times", async () => {
+    vi.mocked(api.getAgyAccount).mockResolvedValue({
+      installed: true,
+      authenticated: true,
+      agyPath: "/h/.local/bin/agy",
+      login: null,
+    });
+    vi.mocked(api.getAgyUsage).mockResolvedValue({
+      ...USAGE,
+      groups: [
+        {
+          name: "Claude and GPT models",
+          models: ["Claude Opus 5.5"],
+          buckets: [
+            {
+              id: "3p-5h",
+              name: "Five Hour Limit Remaining",
+              window: "5h",
+              remainingFraction: 1,
+              resetTime: "1970-01-01T00:00:00Z",
+            },
+            {
+              id: "3p-weekly",
+              name: "Weekly Limit Remaining",
+              window: "weekly",
+              remainingFraction: 0.66,
+              resetTime: "2026-12-09T08:52:14Z",
+            },
+          ],
+        },
+      ],
+    });
+    renderCard();
+    await screen.findByText("Claude and GPT models");
+    expect(screen.queryByText(/1\/1/)).toBeNull();
+    // Only the active weekly bucket should display a "Resets:" label.
+    expect(screen.getAllByText(/^Resets:/).length).toBe(1);
+  });
+
+  it("refreshes quota in parallel without waiting for account re-probe", async () => {
+    let resolveFreshAccount!: (value: {
+      installed: boolean;
+      authenticated: boolean;
+      agyPath: string;
+      login: null;
+    }) => void;
+    vi.mocked(api.getAgyAccount)
+      .mockResolvedValueOnce({
+        installed: true,
+        authenticated: true,
+        agyPath: "/h/.local/bin/agy",
+        login: null,
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFreshAccount = resolve;
+          }),
+      );
+    renderCard();
+    await screen.findByText("Gemini Models");
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    // Quota refresh must start immediately while getAgyAccount({ fresh: true })
+    // is still pending.
+    await waitFor(() =>
+      expect(api.getAgyUsage).toHaveBeenCalledWith({ fresh: true }),
+    );
+    resolveFreshAccount({
+      installed: true,
+      authenticated: true,
+      agyPath: "/h/.local/bin/agy",
+      login: null,
+    });
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("button", { name: "Refresh" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(false),
+    );
+  });
+
+  it("displays account email and subscription tier when provided", async () => {
+    vi.mocked(api.getAgyAccount).mockResolvedValue({
+      installed: true,
+      authenticated: true,
+      agyPath: "/h/.local/bin/agy",
+      login: null,
+      email: "user@example.com",
+      plan: "Google AI Ultra",
+    });
+    renderCard();
+    await screen.findByText("user@example.com");
+    screen.getByText("Google AI Ultra · Signed in");
+  });
 });

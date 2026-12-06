@@ -14,10 +14,18 @@
  * inside the resident runtime (same pattern as `cursor-prepare.ts`).
  */
 
+import { randomBytes } from "node:crypto";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { getLogger } from "../../logging/logger.js";
 import { canonicalizeProjectPath } from "../../projects/paths.js";
 import { ACPClient } from "./acp/client.js";
 import { AGY_CLIENT_CAPABILITIES } from "./agy-acp-tools.js";
+import {
+  type AgyLanguageServer,
+  parseAgyLanguageServerHttpPort,
+} from "./agy-fork.js";
 import { agySpawnEnv, findAgyPath } from "./agy.js";
 
 const log = getLogger();
@@ -41,6 +49,28 @@ interface WarmEntry {
 const warmClients = new Map<string, WarmEntry>();
 /** Tracks entries whose boot handshake has not settled yet (even after claim). */
 const inFlightEntries = new Set<WarmEntry>();
+/** Embedded Connect HTTP Language Server handle attached to a warm ACP client. */
+const clientLanguageServers = new WeakMap<
+  ACPClient,
+  { server: AgyLanguageServer; logDir: string }
+>();
+
+/**
+ * Return the embedded Language Server endpoint for a warm `ACPClient`, if it
+ * booted with `--log-file` and reported its HTTP port.
+ */
+export function getAgyClientLanguageServer(
+  client: ACPClient,
+): AgyLanguageServer | null {
+  return clientLanguageServers.get(client)?.server ?? null;
+}
+
+function cleanupClientLogDir(client: ACPClient): void {
+  const meta = clientLanguageServers.get(client);
+  if (!meta) return;
+  clientLanguageServers.delete(client);
+  void rm(meta.logDir, { recursive: true, force: true }).catch(() => undefined);
+}
 
 function currentProxyKey(): string {
   return `${process.env.YEP_AGY_PROXY?.trim() ?? ""}\0${process.env.NO_PROXY?.trim() ?? ""}`;
@@ -74,20 +104,27 @@ export async function connectBootedAgy(
   }
   options.signal?.throwIfAborted();
   const client = options.client ?? new ACPClient();
+  const logDir = await mkdtemp(join(tmpdir(), "yep-agy-warm-"));
+  const logPath = join(logDir, "acp.log");
+  const token = randomBytes(24).toString("hex");
   let expired = false;
   const cancel = () => {
     expired = true;
     client.close();
+    void rm(logDir, { recursive: true, force: true }).catch(() => undefined);
   };
   options.signal?.addEventListener("abort", cancel, { once: true });
   try {
     await withDeadline(
       (async () => {
-        const env = await agySpawnEnv(agyPath);
+        const env = {
+          ...(await agySpawnEnv(agyPath)),
+          ANTIGRAVITY_SERVER_CSRF_TOKEN: token,
+        };
         if (expired) return;
         await client.connect({
           command: agyPath,
-          args: ["acp"],
+          args: ["acp", "--log-file", logPath],
           cwd,
           env,
         });
@@ -102,6 +139,19 @@ export async function connectBootedAgy(
       "warm boot",
     );
     options.signal?.throwIfAborted();
+    const logText = await readFile(logPath, "utf8").catch(() => "");
+    const port = parseAgyLanguageServerHttpPort(logText);
+    if (port) {
+      clientLanguageServers.set(client, { server: { port, token }, logDir });
+      // Wrap close() so the temp log directory is removed once the session ends.
+      const originalClose = client.close.bind(client);
+      client.close = () => {
+        cleanupClientLogDir(client);
+        originalClose();
+      };
+    } else {
+      void rm(logDir, { recursive: true, force: true }).catch(() => undefined);
+    }
     return client;
   } catch (error) {
     if (!expired) cancel();
@@ -212,6 +262,7 @@ export function warmAgyClient(input: { cwd: string }): Promise<void> {
             if (warmClients.get(cwd) === entry) {
               warmClients.delete(cwd);
             }
+            client.close();
           });
         }
       }

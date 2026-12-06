@@ -84,6 +84,7 @@ import { attachExternalRuntime } from "./runtime/external-runtime-attach.js";
 import type { RuntimeController } from "./runtime/types.js";
 import { detectCodexCli } from "./sdk/cli-detection.js";
 import { initMessageLogger } from "./sdk/messageLogger.js";
+import { closeAgyLanguageServerPool } from "./sdk/providers/agy-ls-pool.js";
 import { codexProvider } from "./sdk/providers/index.js";
 import { isProviderEnabled } from "./sdk/providers/policy.js";
 import {
@@ -97,7 +98,11 @@ import {
   SharingService,
 } from "./services/index.js";
 import { AGY_BRAIN_DIR } from "./sessions/agy-store.js";
-import { CURSOR_ACP_SESSIONS_DIR } from "./sessions/cursor-reader.js";
+import {
+  CURSOR_ACP_SESSIONS_DIR,
+  CURSOR_CHATS_DIR,
+  resolveCursorHostSessionsDirs,
+} from "./sessions/cursor-reader.js";
 import { DSH_SESSIONS_DIR } from "./sessions/dsh-store.js";
 import { MCODE_SESSIONS_DIR } from "./sessions/mcode-store.js";
 import { PI_SESSIONS_DIR } from "./sessions/pi-files.js";
@@ -305,6 +310,15 @@ async function gracefulShutdown(signal: string, exitCode = 0): Promise<void> {
       // Ignore close errors during shutdown
     }
     dedicatedTlsServerForShutdown = null;
+  }
+
+  try {
+    await closeAgyLanguageServerPool();
+  } catch (error) {
+    console.error(
+      "[Shutdown] Error closing Antigravity Language Server pool:",
+      error,
+    );
   }
 
   closeCodexCorrelationDebugLogger();
@@ -590,13 +604,21 @@ createWatcherIfExists(config.claudeSessionsDir, "claude", true, true);
 createWatcherIfExists(config.geminiSessionsDir, "gemini", false, true);
 createWatcherIfExists(config.codexSessionsDir, "codex", false, true);
 createWatcherIfExists(PI_SESSIONS_DIR, "pi", true, true);
-createWatcherIfExists(
+const cursorWatchDebounceMs =
+  process.platform === "darwin" || process.platform === "win32" ? 5_000 : 0;
+for (const cursorWatchDir of [
   CURSOR_ACP_SESSIONS_DIR,
-  "cursor",
-  false,
-  true,
-  process.platform === "darwin" || process.platform === "win32" ? 5_000 : 0,
-);
+  CURSOR_CHATS_DIR,
+  ...resolveCursorHostSessionsDirs(),
+]) {
+  createWatcherIfExists(
+    cursorWatchDir,
+    "cursor",
+    false,
+    true,
+    cursorWatchDebounceMs,
+  );
+}
 if (isProviderEnabled("mcode", config.enabledProviders)) {
   createWatcherIfExists(MCODE_SESSIONS_DIR, "mcode", false, true);
 }

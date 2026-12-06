@@ -1054,6 +1054,26 @@ export function createSessionDisplaySource(
         const statuses =
           loaded.summary.lastTurnStatus ??
           (loaded.summary.interrupted ? "incomplete" : undefined);
+        let agyTurnCompletedAt: string | undefined;
+        if (
+          !cursor &&
+          resolved.source.provider === "agy" &&
+          loaded.summary.updatedAt
+        ) {
+          const updatedMs = Date.parse(loaded.summary.updatedAt);
+          const lastMessageTimestamp = selectedMessages.at(-1)?.timestamp;
+          const lastMsgMs =
+            typeof lastMessageTimestamp === "string"
+              ? Date.parse(lastMessageTimestamp)
+              : Number.NaN;
+          if (
+            Number.isFinite(updatedMs) &&
+            (!Number.isFinite(lastMsgMs) ||
+              (updatedMs > lastMsgMs && updatedMs - lastMsgMs <= 30 * 60_000))
+          ) {
+            agyTurnCompletedAt = loaded.summary.updatedAt;
+          }
+        }
         return {
           provider: resolved.source.provider,
           messages: selectedMessages,
@@ -1064,7 +1084,12 @@ export function createSessionDisplaySource(
           (statuses === "completed" ||
             statuses === "failed" ||
             statuses === "interrupted")
-            ? { turnStatuses: { session: statuses } }
+            ? {
+                turnStatuses: { session: statuses },
+                ...(agyTurnCompletedAt
+                  ? { turnCompletedAt: { session: agyTurnCompletedAt } }
+                  : {}),
+              }
             : {}),
           activity: activity(resolved, statuses),
           stamp: sourceStamp,

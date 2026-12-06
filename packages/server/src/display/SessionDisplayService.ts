@@ -129,12 +129,20 @@ interface Entry {
   provider?: string;
   stamp?: string;
   refreshing?: Promise<void>;
+  pendingForceRefresh?: boolean;
   flushTimer?: ReturnType<typeof setTimeout>;
   pollTimer?: ReturnType<typeof setTimeout>;
   expiry?: ReturnType<typeof setTimeout>;
 }
 const MAX_DETAILS_BYTES = 8 * 1024 * 1024;
 const MAX_BODY_PAGE = 128 * 1024;
+const SETTLED_DISPLAY_ACTIVITIES = new Set([
+  "completed",
+  "interrupted",
+  "failed",
+  "incomplete",
+]);
+const SETTLED_OVERLAY_GRACE_MS = 2_000;
 const CONTROL_EVENTS = new Set([
   "connected",
   "status",
@@ -390,38 +398,74 @@ function claimLivePrompts(
   messages: readonly Message[],
 ): Message[] {
   const live = [...entry.overlay]
-    .filter(([, message]) => message.type === "user")
-    .flatMap(([key, message]) =>
-      userPromptBody(message) ? [{ key, message }] : [],
-    );
+    .filter(([, message]) => isUserPromptRow(message))
+    .flatMap(([key, message]) => {
+      const body = userPromptBody(message);
+      if (!body) return [];
+      const ts =
+        typeof message.timestamp === "string"
+          ? Date.parse(message.timestamp)
+          : Number.NaN;
+      return [{ key, message, ts }];
+    });
   if (!live.length) return [...messages];
-  return messages.map((message) => {
-    if (!isUserPromptRow(message)) return message;
+  // Match from newest persisted prompts backward so a repeated follow-up
+  // prompt (e.g. "continue") never steals an older historical turn's row.
+  const out = [...messages];
+  for (let i = out.length - 1; i >= 0; i--) {
+    const message = out[i];
+    if (!message || !isUserPromptRow(message)) continue;
     const body = userPromptBody(message);
-    const index = live.findIndex(({ message: candidate }) =>
-      userPromptsMatch(body, userPromptBody(candidate)),
-    );
-    const claimed = index === -1 ? undefined : live.splice(index, 1)[0];
-    if (!claimed) return message;
+    const persistedTs =
+      typeof message.timestamp === "string"
+        ? Date.parse(message.timestamp)
+        : Number.NaN;
+    let matchIndex = -1;
+    for (let j = live.length - 1; j >= 0; j--) {
+      const candidate = live[j];
+      if (
+        !candidate ||
+        !userPromptsMatch(body, userPromptBody(candidate.message))
+      )
+        continue;
+      if (
+        Number.isFinite(persistedTs) &&
+        Number.isFinite(candidate.ts) &&
+        persistedTs < candidate.ts - 60_000
+      ) {
+        continue;
+      }
+      matchIndex = j;
+      break;
+    }
+    const claimed =
+      matchIndex === -1 ? undefined : live.splice(matchIndex, 1)[0];
+    if (!claimed) continue;
     const identity =
       claimed.message.clientUserMessageId ??
       claimed.message.uuid ??
       claimed.message.id;
     const tempId = claimed.message.tempId;
     entry.overlay.delete(claimed.key);
-    return {
+    out[i] = {
       ...message,
       ...(typeof identity === "string"
         ? { clientUserMessageId: identity }
         : {}),
       ...(typeof tempId === "string" ? { tempId } : {}),
     };
-  });
+  }
+  return out;
 }
 
 /** A prompt the provider never persisted is a dropped insert, not live news. */
 function dropUnclaimedPrompts(entry: Entry, activity: unknown): void {
-  if (activity === "running" || activity === "hold") return;
+  if (
+    activity === "running" ||
+    activity === "hold" ||
+    activity === "waiting-input"
+  )
+    return;
   // A prompt is published before the provider writes it; a refresh that lands
   // in that window must not drop it. The insert is stale only after a while.
   const cutoff = Date.now() - 5_000;
@@ -434,6 +478,149 @@ function dropUnclaimedPrompts(entry: Entry, activity: unknown): void {
     if (!(timestamp < cutoff)) continue;
     entry.overlay.delete(key);
   }
+}
+
+function isPersistedFinalAssistantMessage(
+  message: Message | undefined,
+): boolean {
+  if (!message || message.type !== "assistant") return false;
+  const content = messageContent(message as unknown as RecordValue);
+  if (typeof content === "string") return content.trim().length > 0;
+  if (!Array.isArray(content)) return false;
+  let hasReadable = false;
+  for (const raw of content) {
+    const block = asRecord(raw);
+    if (!block) continue;
+    if (block.type === "tool_use") return false;
+    if (
+      (block.type === "text" &&
+        typeof block.text === "string" &&
+        block.text.trim().length > 0) ||
+      (block.type === "thinking" &&
+        typeof block.thinking === "string" &&
+        block.thinking.trim().length > 0)
+    ) {
+      hasReadable = true;
+    }
+  }
+  return hasReadable;
+}
+
+/**
+ * Retire unmatched live tool rows once a prose-from-file turn has settled.
+ *
+ * If a provider's persisted tool call id could not be correlated with the live
+ * stream id (e.g. missing conversation store or fallback synthesized ids), the
+ * live row would otherwise stay in the overlay forever, replay after later
+ * turns, and flip a settled projection back to `running`.
+ */
+function dropSettledOverlayTools(entry: Entry, page: DisplaySourcePage): void {
+  const cutoff = Date.now() - SETTLED_OVERLAY_GRACE_MS;
+  let latestPersistedPromptMs = Number.NEGATIVE_INFINITY;
+  let latestPersistedFinalAnswerMs = Number.NEGATIVE_INFINITY;
+  for (const message of page.messages) {
+    const ts =
+      typeof message.timestamp === "string"
+        ? Date.parse(message.timestamp)
+        : Number.NaN;
+    if (!Number.isFinite(ts)) continue;
+    if (isUserPromptRow(message)) {
+      latestPersistedPromptMs = Math.max(latestPersistedPromptMs, ts);
+    } else if (
+      message.type === "assistant" &&
+      message.codexMessagePhase === "final_answer"
+    ) {
+      latestPersistedFinalAnswerMs = Math.max(latestPersistedFinalAnswerMs, ts);
+    }
+  }
+  // Once the settled transcript already ends with a tool-less assistant reply,
+  // every tool invocation from this turn has already been persisted ahead of it.
+  const lastPersistedMessage = page.messages.at(-1);
+  const settledFinalReplyPersisted =
+    isPersistedFinalAssistantMessage(lastPersistedMessage);
+  const lastPersistedMsgMs =
+    typeof lastPersistedMessage?.timestamp === "string"
+      ? Date.parse(lastPersistedMessage.timestamp)
+      : Number.NaN;
+  for (const [key, message] of entry.overlay) {
+    if (message.type === "system" || message.type === "result") continue;
+    const content = messageContent(message);
+    const blocks = Array.isArray(content) ? content.map(asRecord) : [];
+    const hasTool = blocks.some(
+      (block) => block?.type === "tool_use" || block?.type === "tool_result",
+    );
+    if (!hasTool) continue;
+    const ts =
+      typeof message.timestamp === "string"
+        ? Date.parse(message.timestamp)
+        : Number.NaN;
+    const withinSettledFinalReplyWindow =
+      settledFinalReplyPersisted &&
+      (!Number.isFinite(lastPersistedMsgMs) ||
+        !Number.isFinite(ts) ||
+        ts <= lastPersistedMsgMs + SETTLED_OVERLAY_GRACE_MS);
+    if (
+      withinSettledFinalReplyWindow ||
+      !Number.isFinite(ts) ||
+      ts < cutoff ||
+      ts < latestPersistedPromptMs ||
+      ts <= latestPersistedFinalAnswerMs
+    ) {
+      entry.overlay.delete(key);
+    }
+  }
+}
+
+function hasExpiredSettledOverlay(entry: Entry): boolean {
+  if (
+    entry.provider !== "pi" &&
+    entry.provider !== "mcode" &&
+    entry.provider !== "agy"
+  ) {
+    return false;
+  }
+  const activity = entry.snapshot?.activity.state;
+  if (!activity || !SETTLED_DISPLAY_ACTIVITIES.has(activity)) return false;
+  const controlState = asRecord(
+    entry.controls.get("status") ?? entry.controls.get("connected"),
+  )?.state;
+  if (
+    controlState === "in-turn" ||
+    controlState === "waiting-input" ||
+    controlState === "hold"
+  ) {
+    return false;
+  }
+  const now = Date.now();
+  const promptCutoff = now - 5_000;
+  const toolCutoff = now - SETTLED_OVERLAY_GRACE_MS;
+  let hasBlockingActiveOverlay = false;
+  let hasExpiredTool = false;
+  for (const message of entry.overlay.values()) {
+    const ts =
+      typeof message.timestamp === "string"
+        ? Date.parse(message.timestamp)
+        : Number.NaN;
+    if (isUserPromptRow(message)) {
+      if (ts < promptCutoff) return true;
+      hasBlockingActiveOverlay = true;
+      continue;
+    }
+    if (message.subtype === "status" && message.status === "compacting") {
+      hasBlockingActiveOverlay = true;
+      continue;
+    }
+    if (message.type === "system" || message.type === "result") continue;
+    const content = messageContent(message);
+    const blocks = Array.isArray(content) ? content.map(asRecord) : [];
+    const hasTool = blocks.some(
+      (block) => block?.type === "tool_use" || block?.type === "tool_result",
+    );
+    if (hasTool && (!Number.isFinite(ts) || ts < toolCutoff)) {
+      hasExpiredTool = true;
+    }
+  }
+  return hasExpiredTool && !hasBlockingActiveOverlay;
 }
 
 function hasToolInvocation(messages: readonly Message[]): boolean {
@@ -632,15 +819,18 @@ export function compactDisplayMessage(message: RecordValue): RecordValue {
             "prompt",
             "plan",
             "todos",
+            "questions",
           ]) {
             const value = input?.[key];
             if (typeof value === "string") args[key] = value.slice(0, 1_024);
             else if (
               Array.isArray(value) &&
-              (key === "plan" || key === "todos")
+              (key === "plan" || key === "todos" || key === "questions")
             )
               args[key] = value.slice(0, 100);
           }
+          const answers = asRecord(input?.answers);
+          if (answers) args.answers = answers;
           if (
             typeof block.name === "string" &&
             [
@@ -1732,6 +1922,13 @@ export class SessionDisplayService {
           previous?.cursorThinkingBefore !== undefined
         )
           compact.cursorThinkingBefore = previous.cursorThinkingBefore;
+        if (compact.tempId === undefined && previous?.tempId !== undefined)
+          compact.tempId = previous.tempId;
+        if (
+          compact.clientUserMessageId === undefined &&
+          previous?.clientUserMessageId !== undefined
+        )
+          compact.clientUserMessageId = previous.clientUserMessageId;
         this.bindCursorThinking(entry, id, compact);
         entry.overlay.set(id, compact);
         if (entry.overlay.size > 2_000) {
@@ -1833,25 +2030,46 @@ export class SessionDisplayService {
     force: boolean,
     timing?: SessionDisplayTimingSink,
   ): Promise<void> {
-    if (entry.refreshing) return entry.refreshing;
+    if (entry.refreshing) {
+      if (force) entry.pendingForceRefresh = true;
+      return entry.refreshing;
+    }
+    let nextForce = force;
     const task = (async () => {
       const source = this.requireSource();
-      if (
-        !force &&
-        (await source.stamp(entry.selection, timing)) === entry.stamp
-      )
+      for (;;) {
+        entry.pendingForceRefresh = false;
+        const forceThisPass = nextForce;
+        nextForce = false;
+        if (
+          !forceThisPass &&
+          !hasExpiredSettledOverlay(entry) &&
+          (await source.stamp(entry.selection, timing)) === entry.stamp
+        ) {
+          if (entry.pendingForceRefresh && !entry.controller.signal.aborted) {
+            nextForce = true;
+            continue;
+          }
+          return;
+        }
+        const page = await source.read(entry.selection, undefined, timing);
+        if (entry.controller.signal.aborted) return;
+        const reduceStartedAt = performance.now();
+        try {
+          this.applySourcePage(entry, page);
+        } finally {
+          timing?.add("reduce", performance.now() - reduceStartedAt);
+        }
+        if (entry.pendingForceRefresh && !entry.controller.signal.aborted) {
+          nextForce = true;
+          continue;
+        }
         return;
-      const page = await source.read(entry.selection, undefined, timing);
-      if (entry.controller.signal.aborted) return;
-      const reduceStartedAt = performance.now();
-      try {
-        this.applySourcePage(entry, page);
-      } finally {
-        timing?.add("reduce", performance.now() - reduceStartedAt);
       }
     })();
     entry.refreshing = task.finally(() => {
       entry.refreshing = undefined;
+      entry.pendingForceRefresh = false;
     });
     return entry.refreshing;
   }
@@ -1938,13 +2156,30 @@ export class SessionDisplayService {
           restored = insertCursorPrompt(restored, message);
       }
     }
-    if (
+    const controlState = asRecord(
+      entry.controls.get("status") ?? entry.controls.get("connected"),
+    )?.state;
+    const proseFromFile =
       page.provider === "pi" ||
       page.provider === "mcode" ||
-      page.provider === "agy"
-    ) {
+      page.provider === "agy";
+    if (proseFromFile) {
       restored = claimLivePrompts(entry, restored);
       dropUnclaimedPrompts(entry, page.activity);
+    }
+    const settledProseFileTurn =
+      proseFromFile &&
+      SETTLED_DISPLAY_ACTIVITIES.has(page.activity) &&
+      controlState !== "in-turn" &&
+      controlState !== "waiting-input" &&
+      controlState !== "hold" &&
+      ![...entry.overlay.values()].some(
+        (message) =>
+          isUserPromptRow(message) ||
+          (message.subtype === "status" && message.status === "compacting"),
+      );
+    if (settledProseFileTurn) {
+      dropSettledOverlayTools(entry, page);
     }
     model.restore(restored, page.turnStatuses, page.turnCompletedAt);
     if (!page.messages.length)
@@ -1960,11 +2195,7 @@ export class SessionDisplayService {
         (page.provider === "cursor" && message.type === "result")
       )
         continue;
-      if (
-        page.provider === "pi" ||
-        page.provider === "mcode" ||
-        page.provider === "agy"
-      ) {
+      if (proseFromFile) {
         if (message.type !== "system" && message.type !== "result") {
           const content = messageContent(message);
           const blocks = Array.isArray(content) ? content.map(asRecord) : [];
@@ -1977,10 +2208,13 @@ export class SessionDisplayService {
               ["tool_use", "tool_result"].includes(String(block?.type)),
             );
             if (tools.length)
-              model.message({
-                ...message,
-                message: { ...asRecord(message.message), content: tools },
-              });
+              model.message(
+                {
+                  ...message,
+                  message: { ...asRecord(message.message), content: tools },
+                },
+                settledProseFileTurn,
+              );
             continue;
           }
         }
@@ -1999,9 +2233,6 @@ export class SessionDisplayService {
     if (page.provider === "cursor" && entry.model)
       model.restoreToolTimings(entry.model.tools.values());
     entry.provider = page.provider;
-    const controlState = asRecord(
-      entry.controls.get("status") ?? entry.controls.get("connected"),
-    )?.state;
     // Cursor persists a finished-looking bubble while the model is still
     // thinking, and an older result can stay in the overlay. Replaying that
     // result closes whichever run is current and the transcript looks idle.

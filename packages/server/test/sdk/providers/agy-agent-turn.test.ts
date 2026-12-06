@@ -60,6 +60,31 @@ process.stdin.on("data", (d) => {
         // A cancelled turn leaves its call open; agy never reports on it.
         update({ sessionUpdate: "tool_call", toolCallId: "call_cancel", status: "in_progress", title: "sleep", rawInput: { CommandLine: "sleep 60" } });
         send({ id: msg.id, result: { stopReason: "cancelled" } });
+      } else if (text === "sync-unclosed") {
+        // A synchronous tool whose terminal update was missed must not stay in openCalls after end_turn.
+        update({ sessionUpdate: "tool_call", toolCallId: "call_sync_read", status: "in_progress", title: "read_file", rawInput: { Path: "/tmp/a.txt" } });
+        send({ id: msg.id, result: { stopReason: "end_turn" } });
+      } else if (text === "cancelled-tool") {
+        // A tool explicitly cancelled during the turn must be cleared from openCalls.
+        update({ sessionUpdate: "tool_call", toolCallId: "call_bg_cancelled", status: "in_progress", title: "sleep", rawInput: { CommandLine: "sleep 60" } });
+        update({ sessionUpdate: "tool_call_update", toolCallId: "call_bg_cancelled", status: "cancelled" });
+        send({ id: msg.id, result: { stopReason: "end_turn" } });
+      } else if (text === "bg-task-completed-update") {
+        // Real agy pattern for backgrounded commands / schedule / invoke_subagent:
+        // ACP emits tool_call_update(status: "completed") immediately with the task id,
+        // then later wakes the agent via SYSTEM_MESSAGE.
+        write("USER_INPUT", { source: "USER_EXPLICIT", content: "<USER_REQUEST>bg</USER_REQUEST>" });
+        update({ sessionUpdate: "tool_call", toolCallId: "call_bg_imm", status: "in_progress", title: "Run run_command", rawInput: { CommandLine: "sleep 2" } });
+        update({ sessionUpdate: "tool_call_update", toolCallId: "call_bg_imm", status: "completed", rawOutput: { output: "Tool is running as a background task with task id: /tmp/brain/task-21" } });
+        chunk("Waiting on task-21.");
+        write("PLANNER_RESPONSE", { content: "Waiting on task-21." });
+        send({ id: msg.id, result: { stopReason: "end_turn" } });
+        setTimeout(async () => {
+          write("SYSTEM_MESSAGE", { source: "SYSTEM", content: "\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T07:14:00Z sender=/tmp/brain/task-21 priority=HIGH content=Task finished\n</SYSTEM_MESSAGE>" });
+          await sleep(150);
+          chunk("task-21 done.");
+          write("PLANNER_RESPONSE", { content: "task-21 done." });
+        }, 700);
       } else if (text.startsWith("start")) {
         wakeHold = text === "start-slow" ? 2500 : 0;
         write("USER_INPUT", { source: "USER_EXPLICIT", content: "<USER_REQUEST>" + text + "</USER_REQUEST>" });
@@ -190,6 +215,23 @@ describe("agy agent-initiated turns", () => {
     expect(session?.hasPendingBackgroundWork?.()).toBe(false);
   }, 20_000);
 
+  it("drops unclosed synchronous tools and cancelled calls on end_turn", async () => {
+    const seen = await start();
+    session?.queue.push({ text: "sync-unclosed", uuid: "client-sync" });
+    await vi.waitFor(
+      () => expect(seen.filter((m) => m.type === "result")).toHaveLength(1),
+      { timeout: 10_000 },
+    );
+    expect(session?.hasPendingBackgroundWork?.()).toBe(false);
+
+    session?.queue.push({ text: "cancelled-tool", uuid: "client-cancelled" });
+    await vi.waitFor(
+      () => expect(seen.filter((m) => m.type === "result")).toHaveLength(2),
+      { timeout: 10_000 },
+    );
+    expect(session?.hasPendingBackgroundWork?.()).toBe(false);
+  }, 20_000);
+
   it("lets a prompt join a turn agy started and end with it", async () => {
     const seen = await start();
     session?.queue.push({ text: "start-slow", uuid: "client-1" });
@@ -236,5 +278,25 @@ describe("agy agent-initiated turns", () => {
     // Exactly one woken turn: the trailing chunk of the prompt's own reply
     // must not open a second one.
     expect(markers(seen).filter((m) => m === "turn_started")).toHaveLength(1);
+  }, 20_000);
+
+  it("retains hasPendingBackgroundWork when a backgrounded tool immediately reports completed in ACP and clears it after the SYSTEM_MESSAGE wake-up", async () => {
+    const seen = await start();
+    session?.queue.push({
+      text: "bg-task-completed-update",
+      uuid: "client-bg",
+    });
+    await vi.waitFor(
+      () => expect(seen.filter((m) => m.type === "result")).toHaveLength(1),
+      { timeout: 10_000 },
+    );
+    // Turn 1 ended and call_bg_imm already emitted status="completed", yet task-21 is still running!
+    expect(session?.hasPendingBackgroundWork?.()).toBe(true);
+
+    await vi.waitFor(
+      () => expect(seen.filter((m) => m.type === "result")).toHaveLength(2),
+      { timeout: 15_000 },
+    );
+    expect(session?.hasPendingBackgroundWork?.()).toBe(false);
   }, 20_000);
 });

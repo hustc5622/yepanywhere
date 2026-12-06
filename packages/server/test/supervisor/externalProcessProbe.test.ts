@@ -223,6 +223,21 @@ describe("commandMatchesProvider", () => {
     ["agy", "agy usage --json", false],
     ["agy", "agy --version", false],
     ["agy", "/tmp/agy-fork-helper", false],
+    [
+      "agy",
+      "/Users/me/.local/bin/agy acp --log-file /var/folders/xx/yep-agy-warm-abc/acp.log",
+      false,
+    ],
+    [
+      "agy",
+      "/Users/me/.local/bin/agy acp --log-file /var/folders/xx/yep-agy-ls-xyz/acp.log",
+      false,
+    ],
+    [
+      "agy",
+      "/Users/me/.local/bin/agy acp --log-file /var/folders/xx/yep-agy-fork-xyz/acp.log",
+      false,
+    ],
     ["cursor", "/Users/me/.local/bin/cursor-agent", true],
     ["cursor", "/Users/me/.local/bin/agent acp", true],
     [

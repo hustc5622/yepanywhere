@@ -78,7 +78,8 @@ export class AgyLoginService {
     private readonly provider: Pick<
       AgyProvider,
       "isInstalled" | "getAuthStatus" | "refreshAuthStatus"
-    >,
+    > &
+      Partial<Pick<AgyProvider, "getAccountIdentity">>,
     private readonly resolveAgyPath: () => Promise<string | null> = () =>
       findAgyPath(),
   ) {}
@@ -102,11 +103,16 @@ export class AgyLoginService {
     const authenticated = options.fresh
       ? await this.provider.refreshAuthStatus()
       : (await this.provider.getAuthStatus()).authenticated;
+    const identity = authenticated
+      ? this.provider.getAccountIdentity?.()
+      : undefined;
     return {
       installed: true,
       authenticated,
       agyPath,
       login: this.getLoginState(),
+      ...(identity?.email ? { email: identity.email } : {}),
+      ...(identity?.plan ? { plan: identity.plan } : {}),
     };
   }
 
@@ -251,7 +257,9 @@ export class AgyLoginService {
     } finally {
       clearTimeout(timeout);
       client.close();
-      await this.provider.refreshAuthStatus().catch(() => false);
+      await this.provider
+        .refreshAuthStatus({ closePool: true })
+        .catch(() => false);
     }
   }
 
@@ -268,7 +276,7 @@ export class AgyLoginService {
       return;
     }
     const authenticated = await this.provider
-      .refreshAuthStatus()
+      .refreshAuthStatus({ closePool: true })
       .catch(() => false);
     if (this.active !== login) return;
     this.finish(

@@ -549,7 +549,7 @@ describe("MessageList active turn timestamp", () => {
       />,
     );
     timestamp = screen.getByTestId("message-actions");
-    expect(timestamp.textContent).toBe(firstUpdate);
+    expect(timestamp.textContent).toBe(secondUpdate);
     expect(timestamp.dataset.lastUpdate).toBe("false");
 
     rerender(
@@ -575,8 +575,68 @@ describe("MessageList active turn timestamp", () => {
       />,
     );
     timestamp = screen.getByTestId("message-actions");
-    expect(timestamp.textContent).toBe(firstUpdate);
+    expect(timestamp.textContent).toBe(secondUpdate);
     expect(timestamp.dataset.lastUpdate).toBe("false");
+  });
+
+  it("displays the final answer completion timestamp rather than the folded process start time", () => {
+    const promptStart = "2026-12-06T07:13:40.000Z";
+    const answerEnd = "2026-12-06T07:15:21.000Z";
+    const items: RenderItem[] = [
+      {
+        ...userPromptItem("u1"),
+        sourceMessages: [
+          {
+            id: "u1",
+            type: "user",
+            content: "Optimize titles",
+            timestamp: promptStart,
+          },
+        ],
+      },
+      {
+        id: "process:u1:0",
+        type: "display_process",
+        projectId: "proj",
+        sessionId: "sess",
+        revision: "v2",
+        process: {
+          type: "process",
+          id: "process:u1:0",
+          status: "completed",
+          stepCount: 5,
+          toolCount: 21,
+          failedToolCount: 1,
+          thinkingCount: 2,
+          updateCount: 0,
+          startedAt: promptStart,
+          endedAt: answerEnd,
+          version: 1,
+          timestamp: promptStart,
+        },
+        sourceMessages: [
+          {
+            id: "process:u1:0",
+            type: "assistant",
+            content: [],
+            timestamp: promptStart,
+          },
+        ],
+      },
+      assistantTextItem("a-final", answerEnd),
+    ];
+
+    render(
+      <MessageList
+        messages={[]}
+        preprocessedItems={items}
+        isProcessing={false}
+      />,
+    );
+
+    const actions = screen.getByTestId("message-actions");
+    expect(actions.textContent).toBe(answerEnd);
+    expect(actions.dataset.lastUpdate).toBe("false");
   });
 
   it("keeps the phase on the live turn and hides it for compaction, history and idle", () => {

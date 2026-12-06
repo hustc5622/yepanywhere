@@ -11,7 +11,7 @@ Antigravity CLI（命令 `agy`，provider 名 `agy`）是 Google 面向个人账
 - Yep 按以下顺序查找 `agy`：`AGY_PATH` → `~/.local/bin/agy` → `/opt/homebrew/bin/agy` → `/usr/local/bin/agy` → `PATH`。launchd 启动的服务不继承 shell `PATH`，所以默认安装位置要排在前面。
 - 登录：凭证存在系统 keychain（macOS Keychain），Yep 不读取。可以在 Yep 里登录（见下节），也可以在 Yep 主机上交互运行一次 `agy`，完成 Google 登录和首次的 ToS 确认。SSH 或无浏览器环境用 `agy acp --login`：它在终端打印授权链接，再从 stdin 读取授权码。
 - 也可以用 API key：在 `~/.gemini/antigravity-cli/settings.json` 里设置 `"modelProvider": "gemini"`，并导出 `GEMINI_API_KEY`。企业账号可以用 ADC（`AGY_ADC_AUTH=true`）。
-- 认证状态：`agy models` 需要登录才能用，Yep 用它同时判断登录态并获取模型目录。结果缓存 5 分钟，未登录时缓存 20 秒。列表接口先返回缓存，后台再刷新。未登录时会话启动报 `agy.auth_required`。
+- 认证状态、账号信息与模型目录：Web/API 进程内通过共享的热 Language Server 池（`packages/server/src/sdk/providers/agy-ls-pool.ts`，至多保留 1 个空闲 10 分钟自动回收的 `agy acp`）并发调用 `GetUserStatus` + `GetAuthStatus` 同时获取登录态、账号邮箱、订阅档位（如 `Google AI Ultra`）和完整模型列表（与 `agy models` 完全一致，热复用约 10～50 ms）；不可用时无缝回退 `agy models`。结果缓存 5 分钟，未登录时缓存 20 秒。列表接口先返回缓存，后台再刷新。未登录时会话启动报 `agy.auth_required`。
 
 ## Yep 内登录
 
@@ -30,10 +30,11 @@ Antigravity CLI（命令 `agy`，provider 名 `agy`）是 Google 面向个人账
 
 和 Codex 用量卡片对齐，额度显示在同一张「Antigravity 用量与账号」卡片里：按额度组（`Gemini Models`、`Claude and GPT models`、`Gemini 4 Argon` 等）显示 5 小时和每周窗口的已用百分比（agy 返回剩余比例，Yep 换算成已用）、重置时间和组内模型，另外显示 AI Credits 余额和升级链接。
 
-- 数据来源：Yep 主机上执行 `agy -p /usage --output-format json` 和 `agy -p /credits --output-format json`（工作目录为临时目录）。这两个是 agy 在 print 模式下直接回答的只读 slash 命令，返回 `num_turns: 0`、空 `conversation_id`，不发起对话、不消耗额度，也不留下会话记录。
-- 参数必须保持原样：会话启动用的 `--disable-slash-commands` 会让 `/usage` 变成一次真实的付费对话。解析时如果 `num_turns` 不为 0，或 `command.name` 不是 `usage`/`quota`（`/credits` 要求是 `credits`），直接判为错误，不展示结果。
-- 状态：`ok`、`not-installed`、`signed-out`（输出含 `Please sign in` 等）、`unavailable`（agy 返回 `status: ERROR`，例如企业账号没有分模型额度）、`error`（启动失败、60 秒超时、无法解析）。`/credits` 失败不影响额度展示。
-- 读取时机：卡片展开且已登录时才读取；只缓存成功结果（5 分钟），并发请求共用一次读取；「刷新」带 `fresh=1` 强制重读。一次读取约 6 秒。
+- 数据来源（主路径 — 复用共享内嵌 Language Server RPC）：`AgyUsageService` 与账号/模型目录探测共用同一个空闲 10 分钟自动回收的 `agy acp` 进程池（`packages/server/src/sdk/providers/agy-ls-pool.ts`，通过 `initialize` + 只读 `session/list` 启动内嵌 Connect HTTP 语言服务，不建会话、不耗额度；登录完成/登出/代理变更时自动重建），并发调用 `LanguageServerService/RetrieveUserQuotaSummary`（缓存或复用刷新时传 `{ forceRefresh: true }`）与 `LanguageServerService/GetUserStatus`（读取 `userTier.availableCredits` 的 `GOOGLE_ONE_AI` 余额与 `upgradeSubscriptionUri`）。首次冷启动约 3 秒，热复用时查询约 30～450 毫秒；若模型目录探测已预热池子，首次展开卡片同样是亚秒级。
+- 兜底回退（print 模式命令）：如果内嵌语言服务 RPC 不可用或返回未知结构，自动回退执行 `agy -p /usage --output-format json` 和 `agy -p /credits --output-format json`（工作目录为临时目录）。这两个是 agy 在 print 模式下直接回答的只读 slash 命令，返回 `num_turns: 0`、空 `conversation_id`，不发起对话、不消耗额度，也不留下会话记录。参数必须保持原样：会话启动用的 `--disable-slash-commands` 会让 `/usage` 变成一次真实的付费对话；解析时如果 `num_turns` 不为 0，或 `command.name` 不是 `usage`/`quota`（`/credits` 要求是 `credits`），直接判为错误。
+- 重置时间过滤：完全未使用的窗口（`remainingFraction >= 1`）或 Unix 零点时间戳（`1970-01-01T00:00:00Z`，即后端空 protobuf Timestamp，旧版在东八区会误显示为 `1/1 08:00`；Gemini 未开窗桶则会返回漂移的 `now + window` 占位时间）一律隐藏重置时间，只在窗口已启用（`remainingFraction < 1`）且时间戳有效时展示绝对重置时间。
+- 状态：`ok`、`not-installed`、`signed-out`（输出含 `Please sign in` 等）、`unavailable`（例如企业账号没有分模型额度）、`error`（启动失败、超时、无法解析）。`GetUserStatus` / `/credits` 失败不影响额度展示。
+- 读取时机：卡片展开且已登录时才读取；只缓存成功结果（5 分钟），并发请求共用一次读取；「刷新」带 `fresh=1` 强制重读，并与账号/模型重检并行发起，不再串行卡在 `agy models` 之后。
 - 接口：`GET /api/providers/agy/usage[?fresh=1]`（受 `ENABLED_PROVIDERS` 控制）。实现：`packages/server/src/sdk/providers/agy-usage.ts`，类型在 `packages/shared/src/agy.ts`。
 
 ## 代理（只有模型流量走远端）
@@ -93,7 +94,7 @@ agy 的后台命令和计时器结束时，agy 会在没有 prompt 的情况下�
 和 Pi、Codex 一样，编辑历史提问会保留原会话，在新会话里继续（source-preserving edit fork）：
 
 - ACP 没有暴露 `/fork`、`/rewind`，但每个 `agy acp` 进程都内嵌 TUI 用的语言服务器。它在回环地址上提供 Connect HTTP+JSON，要求 `x-antigravity-csrf-token`；令牌可以用环境变量 `ANTIGRAVITY_SERVER_CSRF_TOKEN` 指定，HTTP 端口只打印在 ACP 日志里（`Language server listening on random port at <port> for HTTP`）。
-- 编辑第 N 步的提问时，Yep 另起一个短命的 `agy acp --log-file <临时文件>`，带上随机令牌，先发 `initialize` 和只读的 `session/list` 让语言服务器启动，从日志读出端口，并等 `session/list` 成功（它同时是登录检查，失败就不分叉，避免留下没人接入的复制会话），再调用 `exa.language_server_pb.LanguageServerService/ForkConversation {sourceCascadeId, forkAtStepIndex: N-1, targetForkWorkspace: "FORK_TARGET_CURRENT_WORKSPACE"}`，拿到 `newCascadeId` 后结束这个进程。之后会话进程照常 `session/resume` 新会话并发送改写后的提问。实现：`packages/server/src/sdk/providers/agy-fork.ts`。
+- 编辑第 N 步的提问时，如果当前工作区已命中 `agy-prepare.ts` 预热好的 `agy acp` 进程，Yep 直接在它的内嵌语言服务器上调 `exa.language_server_pb.LanguageServerService/ForkConversation {sourceCascadeId, forkAtStepIndex: N-1, targetForkWorkspace: "FORK_TARGET_CURRENT_WORKSPACE"}`（约 50 ms，免去二次冷启动），随后在同一个进程上 `session/resume` 新会话；未命中预热池时回退为短命 `agy acp --log-file <临时文件>` 走相同的 `ForkConversation` 流程（先发 `initialize` 和只读 `session/list` 校验登录，拿到 `newCascadeId` 后结束临时进程）。实现：`packages/server/src/sdk/providers/agy-fork.ts`、`agy-prepare.ts`。
 - `forkAtStepIndex` 包含该步：新会话复制 `0..N-1` 步，保留原来的 step 序号、时间戳和工作区，末尾再加一条 fork 通知（`SYSTEM_MESSAGE`）。agy 拒绝在用户提问那一步分叉（`that step is a user message`），所以连续两条提问之间没有回复时无法编辑后一条。
 - 编辑第一条提问（N = 0）没有可保留的历史，直接 `session/new`。
 - 只分叉对话，不回退工作区文件（和终端 `/fork`、其他 provider 的编辑一致）。fork 不调用模型，实测约 1～6 秒（主要是语言服务器启动）。
@@ -158,7 +159,7 @@ Antigravity CLI（核对版本 `1.5.21`）提供两套独立能力：一是单�
 
 - 原地回退（`/rewind`，语言服务器的 `RevertToCascadeStep`）：会改写原会话，Yep 的编辑统一走保留原会话的分叉，不接入。
 - 逐字流式显示正文：ACP 会推送正文增量，但为了和磁盘记录对齐，展示层按 step 整段显示。ACP 也不推送 thinking，thinking 只在历史里出现。
-- 多账号：未实现（`--app-data-dir` 能否隔离 keychain 还没验证）。界面也不显示账号邮箱：agy 不对外提供邮箱，只在日志里出现。
+- 多账号：未实现（`--app-data-dir` 能否隔离 keychain 还没验证）。单账号的邮箱与订阅档位（如 `Google AI Ultra`）现已通过内嵌语言服务器 `GetUserStatus` 在「Antigravity 用量与账号」卡片中展示。
 - MCP 注入：ACP 的 `session/new` 支持 `mcpServers`，HTTP 类 MCP 需要 `--process-per-session`，目前尚未接入。
 
 ## 参考与验证

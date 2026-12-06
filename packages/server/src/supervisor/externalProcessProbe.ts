@@ -288,6 +288,12 @@ function commandMatchesAnyProvider(command: string): boolean {
  */
 const AGY_SHORT_LIVED =
   /(?:^|[/\s])agy\s+(?:models|usage|credits|login|logout|update|version|help|--version|-v|--help|-h|--login)\b/;
+/**
+ * Yep's own internal agy warm/language-server pool processes use temp log
+ * directories prefixed with `yep-agy-warm-` or `yep-agy-ls-` and must not be
+ * mistaken for an external user-driven agy CLI session.
+ */
+const AGY_INTERNAL_POOL = /yep-agy-(?:warm|ls|fork)-/;
 
 /** Whether a process command line belongs to a provider's CLI. Exported for tests. */
 export function commandMatchesProvider(
@@ -310,7 +316,8 @@ export function commandMatchesProvider(
       // `agy` (interactive) and `agy acp` driven by another ACP client.
       return (
         /(?:^|[/\s])agy(?:\s|$)/.test(normalized) &&
-        !AGY_SHORT_LIVED.test(normalized)
+        !AGY_SHORT_LIVED.test(normalized) &&
+        !AGY_INTERNAL_POOL.test(normalized)
       );
     case "cursor":
       // The Cursor IDE's background agent worker is not a CLI session.

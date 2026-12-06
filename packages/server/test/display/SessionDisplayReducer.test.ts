@@ -1109,6 +1109,89 @@ describe("SessionDisplayReducer live tool starts", () => {
     // Never moves a start earlier than what history recorded.
     expect(steps[2]?.timestamp).toBe("2026-11-22T15:48:29.000Z");
   });
+
+  it("ignores tool_result for UpdatePlan and TodoWrite without spawning a phantom Tool group", () => {
+    const model = new SessionDisplayReducer(view, "agy", {
+      foldSettled: true,
+    });
+    model.message({ ...prompt, timestamp: "2026-12-06T09:24:00.000Z" }, true);
+    model.message(
+      {
+        uuid: "agy-step-165",
+        type: "assistant",
+        timestamp: "2026-12-06T09:24:53.000Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "Verification report confirms..." },
+            { type: "text", text: "已完成最终回读与结构核对。" },
+            {
+              type: "tool_use",
+              id: "call_plan_1",
+              name: "UpdatePlan",
+              input: {
+                plan: [{ step: "Verify Feishu blocks", status: "completed" }],
+              },
+            },
+          ],
+        },
+      },
+      true,
+    );
+    model.message(
+      {
+        uuid: "agy-step-166",
+        type: "user",
+        timestamp: "2026-12-06T09:25:01.000Z",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "call_plan_1",
+              content: "OK",
+              durationMs: 0,
+            },
+          ],
+        },
+      },
+      true,
+    );
+    model.message(
+      {
+        uuid: "agy-step-167",
+        type: "assistant",
+        timestamp: "2026-12-06T09:25:05.000Z",
+        codexMessagePhase: "final_answer",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "交付结果已完成。" }],
+        },
+      },
+      true,
+    );
+    model.setRuntime("completed");
+
+    const snap = model.snapshot();
+    expect(groups(snap)).toHaveLength(0);
+    const processNode = snap.nodes.find(
+      (node) => node.type === "segment" && node.segment.type === "process",
+    );
+    expect(processNode).toBeDefined();
+    if (
+      processNode?.type === "segment" &&
+      processNode.segment.type === "process"
+    ) {
+      expect(processNode.segment.toolCount).toBe(0);
+      const folded = model.processNodes(processNode.segment.id) ?? [];
+      expect(
+        folded.some(
+          (node) =>
+            node.type === "segment" && node.segment.type === "tool_group",
+        ),
+      ).toBe(false);
+    }
+  });
 });
 
 function required<T>(value: T | null | undefined): T {

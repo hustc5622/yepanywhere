@@ -338,6 +338,8 @@ export class SessionDisplayReducer {
   /** Tool records in creation order, used to detect stranded steps. */
   private toolOrder: DisplayToolRecord[] = [];
   private rawToolIds = new Map<string, string>();
+  private ignoredTools = new Set<string>();
+  private ignoredRawToolIds = new Set<string>();
   private aliases = new Map<string, string>();
   private committed = new Set<string>();
   private currentRun = "session";
@@ -854,8 +856,10 @@ export class SessionDisplayReducer {
     if (
       (this.provider === "codex" || this.provider === "codex-oss") &&
       isCodexAgentWaitTool(originalName)
-    )
+    ) {
+      this.ignoreToolCall(id, rawId);
       return;
+    }
     const normalized =
       block.input !== undefined &&
       (this.provider === "codex" || this.provider === "codex-oss")
@@ -864,6 +868,7 @@ export class SessionDisplayReducer {
     const name = normalized?.toolName ?? originalName;
     const normalizedName = name.toLowerCase().replace(/[^a-z]/g, "");
     if (["updateplan", "todowrite", "todoupdate"].includes(normalizedName)) {
+      this.ignoreToolCall(id, rawId);
       const args = record(block.input);
       const plan = args?.plan ?? args?.todos;
       const text = Array.isArray(plan)
@@ -1000,6 +1005,33 @@ export class SessionDisplayReducer {
     tool.check ||= isCheckTool(input);
   }
 
+  private ignoreToolCall(id: string, rawId: string): void {
+    this.ignoredTools.add(id);
+    this.ignoredRawToolIds.add(rawId);
+    const existing = this.tools.get(id);
+    if (!existing) return;
+    this.tools.delete(id);
+    if (this.rawToolIds.get(rawId) === id) {
+      this.rawToolIds.delete(rawId);
+    }
+    const orderIdx = this.toolOrder.indexOf(existing);
+    if (orderIdx >= 0) this.toolOrder.splice(orderIdx, 1);
+    const group = this.groups.get(existing.step.groupId);
+    if (group) {
+      group.tools = group.tools.filter((toolId) => toolId !== id);
+      if (group.tools.length === 0) {
+        this.groups.delete(group.id);
+        this.removeNode(group.id);
+        if (this.currentGroup === group.id) this.currentGroup = undefined;
+      } else {
+        group.tools.forEach((toolId, pos) => {
+          const member = this.tools.get(toolId);
+          if (member) member.position = pos;
+        });
+      }
+    }
+  }
+
   private completionTimestamp(
     tool: DisplayToolRecord,
     timestamp: string | undefined,
@@ -1029,7 +1061,12 @@ export class SessionDisplayReducer {
     const rawId = string(block.tool_use_id);
     if (!rawId) return;
     let id = displayToolId(runId, rawId);
-    if (!this.tools.has(id)) id = this.rawToolIds.get(rawId) ?? id;
+    if (this.ignoredTools.has(id)) return;
+    if (!this.tools.has(id)) {
+      if (this.ignoredRawToolIds.has(rawId)) return;
+      id = this.rawToolIds.get(rawId) ?? id;
+    }
+    if (this.ignoredTools.has(id)) return;
     let tool = this.tools.get(id);
     if (!tool) {
       // A result without its call cannot establish when execution started.

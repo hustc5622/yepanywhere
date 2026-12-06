@@ -22,6 +22,7 @@ import {
   normalizeAgyToolArguments,
   readAgyToolTiming,
 } from "../../src/sessions/agy-tools.js";
+import { convertPiSession } from "../../src/sessions/normalization.js";
 
 function openSqlite() {
   const sqlite = process.getBuiltinModule?.("node:sqlite") as
@@ -458,6 +459,89 @@ describe("agy store helpers", () => {
     expect(extractAgyPayloadCallIds(payload)).toEqual([first, second]);
   });
 
+  it("ignores snake_case tool names like call_mcp_tool and embedded fallback ids", () => {
+    const first = "call_18374649028957449318";
+    const toolName = "call_mcp_tool";
+    const second = "call_18374649028957447303";
+    const argText = "unrelated text mentioning call_9999999999999999999";
+    const payload = Buffer.concat([
+      Buffer.from([0x12, first.length]),
+      Buffer.from(first, "utf8"),
+      Buffer.from([0x1a, toolName.length]),
+      Buffer.from(toolName, "utf8"),
+      Buffer.from([0x22, argText.length]),
+      Buffer.from(argText, "utf8"),
+      Buffer.from([0x12, second.length]),
+      Buffer.from(second, "utf8"),
+    ]);
+    expect(extractAgyPayloadCallIds(payload)).toEqual([first, second]);
+  });
+
+  it("recovers ACP call ids from following GENERIC steps when PLANNER_RESPONSE omits them", async () => {
+    const piSession = await buildAgyPiSession(
+      [
+        {
+          stepIndex: 1,
+          type: "PLANNER_RESPONSE",
+          media: [],
+          toolCalls: [
+            { name: "call_mcp_tool", args: { ServerName: "lark" } },
+            { name: "read_file", args: { Path: "/w/a.ts" } },
+          ],
+        },
+        {
+          stepIndex: 2,
+          type: "SYSTEM_MESSAGE",
+          status: "DONE",
+          content: "<SYSTEM_MESSAGE>noop</SYSTEM_MESSAGE>",
+          media: [],
+          toolCalls: [],
+        },
+        {
+          stepIndex: 3,
+          type: "GENERIC",
+          status: "DONE",
+          content: "mcp ok",
+          media: [],
+          toolCalls: [],
+        },
+        {
+          stepIndex: 4,
+          type: "GENERIC",
+          status: "DONE",
+          content: "file ok",
+          media: [],
+          toolCalls: [],
+        },
+      ],
+      { sessionId: SESSION_ID, cwd: "/w", createdAtMs: 1_000 },
+      new Map([
+        [1, []],
+        [3, ["call_3000018869510623064"]],
+        [4, ["call_3000018869510623065"]],
+      ]),
+    );
+    const assistant = piSession.entries[0];
+    expect(
+      assistant?.type === "message" &&
+        assistant.message.role === "assistant" &&
+        assistant.message.content
+          .filter((b) => b.type === "toolCall")
+          .map((b) => b.id),
+    ).toEqual(["call_3000018869510623064", "call_3000018869510623065"]);
+    const results = piSession.entries
+      .slice(1)
+      .map((entry) =>
+        entry.type === "message" && entry.message.role === "toolResult"
+          ? entry.message.toolCallId
+          : null,
+      );
+    expect(results).toEqual([
+      "call_3000018869510623064",
+      "call_3000018869510623065",
+    ]);
+  });
+
   it("adapts edit_file and update_steps and preserves GENERIC media images", async () => {
     expect(canonicalizeAgyToolName("edit_file")).toBe("Edit");
     expect(
@@ -643,5 +727,324 @@ describe("agy reply phases", () => {
       },
     });
     expect(internalOnly.artifact).toBeUndefined();
+  });
+
+  it("ignores call_mcp_tool and stray call_<digits> in args while aligning parallel batch call IDs", async () => {
+    const protoString = (s: string) =>
+      Buffer.concat([Buffer.from([s.length]), Buffer.from(s, "latin1")]);
+    const plannerPayload = Buffer.concat([
+      protoString("call_8062047885158597401"),
+      protoString("call_8062047885158596884"),
+      protoString("call_mcp_tool"),
+      // Stray literal inside tool arguments that does not appear on any GENERIC result step:
+      protoString("call_999999999999"),
+      protoString("call_8062047885158600463"),
+      protoString("call_mcp_tool"),
+      protoString("call_8062047885158599946"),
+      protoString("call_mcp_tool"),
+    ]);
+    const extracted = extractAgyPayloadCallIds(plannerPayload);
+    expect(extracted).not.toContain("call_mcp_tool");
+
+    const session = await buildAgyPiSession(
+      [
+        {
+          stepIndex: 0,
+          type: "USER_INPUT",
+          content: "<USER_REQUEST>verify</USER_REQUEST>",
+          media: [],
+          toolCalls: [],
+        },
+        {
+          stepIndex: 1,
+          type: "PLANNER_RESPONSE",
+          media: [],
+          toolCalls: [
+            { name: "update_steps", args: { steps: [] } },
+            {
+              name: "call_mcp_tool",
+              args: { ServerName: "lark", ToolName: "doc_raw" },
+            },
+            {
+              name: "call_mcp_tool",
+              args: { ServerName: "lark", ToolName: "block_list" },
+            },
+            {
+              name: "call_mcp_tool",
+              args: { ServerName: "lark", ToolName: "wiki_list" },
+            },
+          ],
+        },
+        {
+          stepIndex: 2,
+          type: "GENERIC",
+          status: "DONE",
+          content: "OK",
+          media: [],
+          toolCalls: [],
+        },
+        {
+          stepIndex: 3,
+          type: "GENERIC",
+          status: "DONE",
+          content: "ok",
+          media: [],
+          toolCalls: [],
+        },
+        {
+          stepIndex: 4,
+          type: "GENERIC",
+          status: "DONE",
+          content: "ok",
+          media: [],
+          toolCalls: [],
+        },
+        {
+          stepIndex: 5,
+          type: "GENERIC",
+          status: "DONE",
+          content: "ok",
+          media: [],
+          toolCalls: [],
+        },
+      ],
+      { sessionId: SESSION_ID, cwd: "/w", createdAtMs: 1_000 },
+      new Map([
+        [1, extracted],
+        [2, ["call_8062047885158597401"]],
+        [3, ["call_8062047885158596884"]],
+        [4, ["call_8062047885158600463"]],
+        [5, ["call_8062047885158599946"]],
+      ]),
+    );
+
+    const plannerEntry = session.entries[1];
+    expect(
+      plannerEntry?.type === "message" &&
+        plannerEntry.message.role === "assistant" &&
+        plannerEntry.message.content.flatMap((b) =>
+          b.type === "toolCall" ? [b.id] : [],
+        ),
+    ).toEqual([
+      "call_8062047885158597401",
+      "call_8062047885158596884",
+      "call_8062047885158600463",
+      "call_8062047885158599946",
+    ]);
+  });
+
+  it("replays structured AskUserQuestion results with option labels and custom answers", async () => {
+    const session = await buildAgyPiSession(
+      [
+        {
+          stepIndex: 0,
+          type: "USER_INPUT",
+          content: "<USER_REQUEST>ask me</USER_REQUEST>",
+          media: [],
+          toolCalls: [],
+        },
+        {
+          stepIndex: 1,
+          type: "PLANNER_RESPONSE",
+          media: [],
+          toolCalls: [
+            {
+              name: "ask_question",
+              args: {
+                questions: [
+                  {
+                    question: "Preferred mode?",
+                    options: ["Mode A", "Mode B"],
+                    is_multi_select: false,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        {
+          stepIndex: 2,
+          type: "GENERIC",
+          status: "DONE",
+          content:
+            'Created At: 2026-12-06T07:15:00Z\nCompleted At: 2026-12-06T07:15:05Z\n{"q1":"2"}',
+          media: [],
+          toolCalls: [],
+        },
+      ],
+      { sessionId: SESSION_ID, cwd: "/w", createdAtMs: 1_000 },
+      new Map(),
+    );
+
+    const converted = convertPiSession(session);
+    const resultMsg = converted.messages.find(
+      (m) => m.tool_use_id === "agy-call-1-0",
+    );
+    expect(resultMsg?.toolUseResult).toEqual({
+      questions: [
+        {
+          id: "q1",
+          question: "Preferred mode?",
+          header: "Question",
+          options: [
+            { label: "Mode A", description: "" },
+            { label: "Mode B", description: "" },
+          ],
+          multiSelect: false,
+        },
+      ],
+      answers: { q1: "Mode B" },
+    });
+  });
+
+  it("splits persisted model tiers, marks cancelled/swarm_wait statuses, and advances settled final timestamp", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "agy-meta-"));
+    try {
+      const sqlite = openSqlite();
+      const db = new sqlite.DatabaseSync(
+        join(tempDir, "conversation_summaries.db"),
+      );
+      db.exec(`CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        step_count INTEGER,
+        last_modified_time TEXT,
+        last_user_input_time TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        parent_conversation_id TEXT
+      )`);
+      const insert = db.prepare(
+        "INSERT INTO conversation_summaries VALUES (?, ?, '', ?, ?, ?, ?, ?, '')",
+      );
+      const idDone = "aaaaaaaa-1111-4111-8111-111111111111";
+      const idCancelled = "bbbbbbbb-2222-4222-8222-222222222222";
+      const idSwarmWait = "cccccccc-3333-4333-8333-333333333333";
+
+      insert.run(
+        idDone,
+        "Done session",
+        2,
+        "2026-12-06 07:15:25+00:00",
+        "2026-12-06 07:13:40+00:00",
+        JSON.stringify(["file:///w"]),
+        "CASCADE_RUN_STATUS_IDLE",
+      );
+      insert.run(
+        idCancelled,
+        "Cancelled session",
+        2,
+        "2026-12-06 07:20:00+00:00",
+        "2026-12-06 07:19:50+00:00",
+        JSON.stringify(["file:///w"]),
+        "CASCADE_RUN_STATUS_CANCELED",
+      );
+      insert.run(
+        idSwarmWait,
+        "Swarm waiting",
+        3,
+        "2026-12-06 07:30:00+00:00",
+        "2026-12-06 07:29:00+00:00",
+        JSON.stringify(["file:///w"]),
+        "CASCADE_RUN_STATUS_IDLE",
+      );
+      db.close();
+
+      const writeSteps = async (id: string, rows: unknown[]) => {
+        const logDir = join(tempDir, "brain", id, ".system_generated", "logs");
+        await mkdir(logDir, { recursive: true });
+        await writeFile(
+          join(logDir, "transcript_full.jsonl"),
+          `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`,
+        );
+      };
+
+      await writeSteps(idDone, [
+        {
+          step_index: 0,
+          type: "USER_INPUT",
+          created_at: "2026-12-06T07:13:40Z",
+          content: "<USER_REQUEST>hi</USER_REQUEST>",
+        },
+        {
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-06T07:15:21Z",
+          model: "gemini-4-neon-high",
+          content: "Final answer.",
+        },
+      ]);
+      await writeSteps(idCancelled, [
+        {
+          step_index: 0,
+          type: "USER_INPUT",
+          created_at: "2026-12-06T07:19:50Z",
+          content: "<USER_REQUEST>stop</USER_REQUEST>",
+        },
+        {
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-06T07:19:55Z",
+          model: "gpt-oss-120b-medium",
+          tool_calls: [
+            { name: "run_command", args: { CommandLine: "sleep 5" } },
+          ],
+        },
+      ]);
+      await writeSteps(idSwarmWait, [
+        {
+          step_index: 0,
+          type: "USER_INPUT",
+          created_at: "2026-12-06T07:29:00Z",
+          content: "<USER_REQUEST>/swarm go</USER_REQUEST>",
+        },
+        {
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-06T07:29:10Z",
+          tool_calls: [{ name: "swarm_wait", args: { since: 1 } }],
+        },
+        {
+          step_index: 2,
+          type: "GENERIC",
+          status: "DONE",
+          created_at: "2026-12-06T07:30:00Z",
+          content: "New message",
+        },
+      ]);
+
+      const reader = new AgySessionReader({
+        dataDir: tempDir,
+        projectPath: "/w",
+      });
+      const list = await reader.listSessions("p" as UrlProjectId);
+      const byId = new Map(list.map((s) => [s.id, s]));
+
+      expect(byId.get(idDone)).toMatchObject({
+        model: "gemini-4-neon",
+        reasoningEffort: "high",
+        lastTurnStatus: "completed",
+        source: "cli",
+      });
+      expect(byId.get(idCancelled)).toMatchObject({
+        model: "gpt-oss-120b-medium",
+        reasoningEffort: undefined,
+        lastTurnStatus: "interrupted",
+      });
+      expect(byId.get(idSwarmWait)?.lastTurnStatus).toBe("completed");
+
+      const loadedDone = await reader.getSession(idDone, "p" as UrlProjectId);
+      expect(
+        loadedDone?.precomputedPiMessages?.messages.at(-1)?.timestamp,
+      ).toBe("2026-12-06T07:15:25.000Z");
+      // Raw PiSessionContent keeps original step created_at for edit-fork matching.
+      expect(
+        loadedDone?.data.provider === "agy" &&
+          loadedDone.data.session.activeEntries.at(-1)?.timestamp,
+      ).toBe("2026-12-06T07:15:21.000Z");
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });

@@ -30,10 +30,16 @@ function windowLabel(bucket: AgyUsageBucket, t: T): string {
   return bucket.name;
 }
 
-function formatResetTime(value: string | null): string | null {
-  if (!value) return null;
+function formatResetTime(
+  value: string | null,
+  remainingFraction: number,
+): string | null {
+  // Unused (100% remaining) windows have not started yet; agy/Google may emit
+  // Unix epoch 0 ("1970-01-01T00:00:00Z") or a drifting now+window placeholder.
+  if (!value || remainingFraction >= 1) return null;
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return null;
+  const ms = date.getTime();
+  if (Number.isNaN(ms) || ms <= 0) return null;
   return new Intl.DateTimeFormat(undefined, {
     month: "numeric",
     day: "numeric",
@@ -54,7 +60,7 @@ function UsageBucket({ bucket }: { bucket: AgyUsageBucket }) {
   const { t } = useI18n();
   // agy reports what is left; Codex shows what is used — align on "used".
   const usedPercent = Math.round((1 - bucket.remainingFraction) * 100);
-  const resetAt = formatResetTime(bucket.resetTime);
+  const resetAt = formatResetTime(bucket.resetTime, bucket.remainingFraction);
   const label = windowLabel(bucket, t);
   return (
     <div className="codex-usage-window">
@@ -327,17 +333,25 @@ export function AgyAccountCard({ onRefresh, defaultExpanded = false }: Props) {
 
   const refresh = () =>
     void run(async () => {
-      await settle();
-      // Signed-out or uninstalled hosts have no quota to read.
-      if (usageRequested.current || signedIn) await loadUsage(true);
+      // Refresh quota in parallel with account/provider re-probing so the card
+      // does not wait serially behind a cold `agy models` round trip.
+      const shouldLoadUsage = usageRequested.current || signedIn;
+      await Promise.all([
+        settle(),
+        shouldLoadUsage ? loadUsage(true) : Promise.resolve(),
+      ]);
     });
 
+  const accountHeading =
+    account?.authenticated && account.email
+      ? account.email
+      : t("agyAccountTitle");
   const statusText = !account
     ? t("agyAccountChecking")
     : !account.installed
       ? null
       : account.authenticated
-        ? t("agyAccountSignedIn")
+        ? [account.plan, t("agyAccountSignedIn")].filter(Boolean).join(" · ")
         : t("agyAccountSignedOut");
 
   return (
@@ -382,7 +396,7 @@ export function AgyAccountCard({ onRefresh, defaultExpanded = false }: Props) {
         <div className="codex-account-block agy-account-body">
           <div className="codex-account-heading">
             <div className="codex-account-identity">
-              <strong>{t("agyAccountTitle")}</strong>
+              <strong>{accountHeading}</strong>
               {statusText && (
                 <span className="codex-usage-plan">{statusText}</span>
               )}

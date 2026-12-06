@@ -1785,9 +1785,17 @@ export class Process {
       };
     }
 
-    // Check permission rules (deny/allow patterns) before mode-based logic
+    // Check permission rules (deny/allow patterns) before mode-based logic.
+    // Interactive prompts (AskUserQuestion, ExitPlanMode) must never be
+    // auto-allowed without human answers.
     const permissionResult = this.checkPermissionRules(toolName, input);
-    if (permissionResult) {
+    if (
+      permissionResult &&
+      !(
+        permissionResult.behavior === "allow" &&
+        (toolName === "AskUserQuestion" || toolName === "ExitPlanMode")
+      )
+    ) {
       return permissionResult;
     }
 
@@ -2324,6 +2332,7 @@ export class Process {
         // Exclude stream_event messages - they're transient streaming deltas that
         // are redundant once the final assistant message arrives. Replaying them
         // causes flickering as the last message appears to stream in again.
+        let emittedMessage = message;
         if (shouldEmitMessage(message) && message.type !== "stream_event") {
           // Check for duplicates before adding to history
           // This handles the case where queueMessage added the optimistic message
@@ -2349,7 +2358,7 @@ export class Process {
             if (optimistic) {
               // Keep one public-history row, but enrich the optimistic entry
               // with the provider's authoritative turn correlation.
-              duplicateBucket[duplicateIndex] = {
+              const merged = {
                 ...optimistic,
                 ...message,
                 tempId: message.tempId ?? optimistic.tempId,
@@ -2361,6 +2370,8 @@ export class Process {
                     ? false
                     : (message.isOptimistic ?? false),
               } as TimestampedSDKMessage;
+              duplicateBucket[duplicateIndex] = merged;
+              emittedMessage = merged;
             }
           } else {
             this.currentBucket.push(message);
@@ -2445,8 +2456,8 @@ export class Process {
 
         // Emit to SSE subscribers
         // See shouldEmitMessage() for why we never filter messages
-        if (shouldEmitMessage(message)) {
-          this.emit({ type: "message", message });
+        if (shouldEmitMessage(emittedMessage)) {
+          this.emit({ type: "message", message: emittedMessage });
         }
 
         if (

@@ -41,7 +41,9 @@ import { AcpCommandTracker } from "../../agent-commands/acp-commands.js";
 import { readAgentCommandCache } from "../../agent-commands/command-cache.js";
 import { getLogger } from "../../logging/logger.js";
 import {
+  type AgySystemAssignment,
   agyTranscriptPath,
+  readAgyRecentSystemMessages,
   readAgyTranscriptTail,
   resolveAgyDataDir,
 } from "../../sessions/agy-store.js";
@@ -74,16 +76,31 @@ import {
   recordAgyToolNames,
   selectAgyConfigValues,
 } from "./agy-acp-tools.js";
-import { forkAgyConversation, planAgyEditFork } from "./agy-fork.js";
+import {
+  forkAgyConversation,
+  forkAgyConversationOnServer,
+  planAgyEditFork,
+} from "./agy-fork.js";
+import {
+  closeAgyLanguageServerPool,
+  getAgyLanguageServerPool,
+  isAgyLocalConnectionError,
+} from "./agy-ls-pool.js";
 import {
   AGY_FALLBACK_MODELS,
   AGY_MODEL_CONFIG_ID,
   AGY_THOUGHT_CONFIG_ID,
+  type AgyAccountIdentity,
   buildAgyModelCatalog,
   parseAgyModelsOutput,
+  parseAgyUserStatusIdentity,
+  parseAgyUserStatusModels,
 } from "./agy-models.js";
 import { ensureAgySplitProxy, getAgyUpstreamFailure } from "./agy-network.js";
-import { claimWarmAgyClient } from "./agy-prepare.js";
+import {
+  claimWarmAgyClient,
+  getAgyClientLanguageServer,
+} from "./agy-prepare.js";
 import {
   buildAgyElicitationContent,
   planAgyQuestionnaire,
@@ -206,6 +223,7 @@ function toolResultMessage(
   id: string,
   update: { content?: unknown; rawOutput?: unknown },
   failed: boolean,
+  startedAtMs?: number,
 ): SDKMessage {
   const raw = update.rawOutput;
   const timing = readAgyToolTiming(
@@ -215,6 +233,11 @@ function toolResultMessage(
         ? raw.output
         : undefined,
   );
+  const durationMs =
+    timing.durationMs ??
+    (startedAtMs !== undefined
+      ? Math.max(0, Date.now() - startedAtMs)
+      : undefined);
   return {
     type: "user",
     uuid: randomUUID(),
@@ -227,9 +250,7 @@ function toolResultMessage(
           tool_use_id: id,
           content: agyToolResultText(update),
           ...(failed ? { is_error: true } : {}),
-          ...(timing.durationMs !== undefined
-            ? { durationMs: timing.durationMs }
-            : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
         },
       ],
     },
@@ -246,6 +267,7 @@ export function convertAgyUpdate(
   sessionId: string,
   seen: Map<string, { name: string; input: string }>,
   names?: ReadonlyMap<string, string>,
+  startedAtMs?: number,
 ): SDKMessage[] {
   switch (update.sessionUpdate) {
     case "tool_call":
@@ -269,6 +291,7 @@ export function convertAgyUpdate(
             update.toolCallId,
             update,
             update.status === "failed",
+            startedAtMs,
           ),
         );
       }
@@ -346,6 +369,54 @@ const AGY_SETTLE_FALLBACK_QUIET_MS = 10_000;
  * longer keeps an idle process from being reclaimed.
  */
 const AGY_BACKGROUND_WORK_MAX_AGE_MS = 6 * 60 * 60_000;
+/**
+ * agy native tools that can continue running in the background after a turn
+ * returns `end_turn` and later wake the agent up. Synchronous tools whose
+ * terminal ACP update was dropped must not keep `openCalls` non-empty.
+ */
+const AGY_BACKGROUND_CAPABLE_TOOLS = new Set([
+  "run_command",
+  "schedule",
+  "invoke_subagent",
+  "run_workflow",
+  "swarm",
+]);
+
+function isAgyCancelledCallStatus(status: unknown): boolean {
+  return status === "cancelled" || status === "canceled";
+}
+
+/**
+ * Observe cancelled tool-call statuses directly on raw JSON-RPC frames:
+ * `@agentclientprotocol/sdk` only permits `pending | in_progress | completed |
+ * failed`, so a `"cancelled"` / `"canceled"` update is dropped before reaching
+ * `sessionUpdate`. Keep `completed` and `failed` out of this hook so a
+ * background task finishing inside `AGY_STRAGGLER_GRACE_MS` still sees its id
+ * in `openCalls` when deciding whether to wake an agent-initiated turn.
+ */
+function recordAgyCancelledCalls(
+  frame: Record<string, unknown>,
+  openCalls: Map<string, number>,
+  cancelledCalls: Set<string>,
+): void {
+  if (frame.method !== "session/update") return;
+  const params = isRecord(frame.params) ? frame.params : undefined;
+  const update = params && isRecord(params.update) ? params.update : undefined;
+  if (!update) return;
+  if (
+    update.sessionUpdate !== "tool_call" &&
+    update.sessionUpdate !== "tool_call_update"
+  ) {
+    return;
+  }
+  if (
+    typeof update.toolCallId === "string" &&
+    isAgyCancelledCallStatus(update.status)
+  ) {
+    cancelledCalls.add(update.toolCallId);
+    openCalls.delete(update.toolCallId);
+  }
+}
 /** Bound a wake-up whose end Yep never observed (agy hung or was killed). */
 const AGY_SETTLE_MAX_QUIET_MS = 30 * 60_000;
 
@@ -361,6 +432,166 @@ function isAgyTextUpdate(notification: SessionNotification): boolean {
 interface PromptTracker {
   promise: Promise<PromptResponse>;
   done: boolean;
+}
+
+interface AgyBackgroundUnit {
+  startedAt: number;
+  kind: "task" | "schedule" | "subagent";
+  recurring?: boolean;
+  syntheticId?: boolean;
+}
+
+const AGY_BG_TASK_OUTPUT_RE =
+  /running as a background task(?:\s+with\s+task\s+id:\s*([^\s\n"',}]+))?/iu;
+const AGY_UUID_RE =
+  /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/iu;
+const AGY_TASK_ID_FIELD_RE =
+  /\b(?:task[_\s-]*id\s*[:=]?\s*|task\s*:\s*)["']?([A-Za-z0-9._/@:-]+)["']?/iu;
+
+function parseSeenInput(rawJson: string | undefined): Record<string, unknown> {
+  if (!rawJson) return {};
+  try {
+    const parsed: unknown = JSON.parse(rawJson);
+    return isRecord(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function deleteMatchingTaskKey(
+  units: Map<string, AgyBackgroundUnit>,
+  target: string,
+): void {
+  const normalized = target.trim();
+  if (!normalized) return;
+  units.delete(normalized);
+  for (const key of [...units.keys()]) {
+    if (key.endsWith(`/${normalized}`) || normalized.endsWith(`/${key}`)) {
+      units.delete(key);
+    }
+  }
+}
+
+function recordAgyBackgroundUnitOnCompletion(
+  toolCallId: string,
+  nativeName: string,
+  rawInput: unknown,
+  update: { content?: unknown; rawOutput?: unknown },
+  units: Map<string, AgyBackgroundUnit>,
+  turnUnits: Set<string>,
+): void {
+  const input = isRecord(rawInput) ? rawInput : {};
+  const resultText = agyToolResultText(update);
+  const rawOut = isRecord(update.rawOutput) ? update.rawOutput : undefined;
+  const register = (key: string, unit: AgyBackgroundUnit) => {
+    units.set(key, unit);
+    turnUnits.add(key);
+  };
+
+  if (nativeName === "run_command" || nativeName === "run_workflow") {
+    const bgMatch = AGY_BG_TASK_OUTPUT_RE.exec(resultText);
+    const isDaemon = input.IsDaemon === true;
+    if (bgMatch || isDaemon) {
+      const explicitId = bgMatch?.[1]?.trim();
+      register(explicitId || `task:${toolCallId}`, {
+        startedAt: Date.now(),
+        kind: "task",
+        recurring: isDaemon,
+        syntheticId: !explicitId,
+      });
+    }
+    return;
+  }
+
+  if (nativeName === "schedule") {
+    const cron =
+      typeof input.CronExpression === "string" &&
+      input.CronExpression.trim().length > 0;
+    const explicitId =
+      (typeof rawOut?.taskId === "string" && rawOut.taskId.trim()) ||
+      (typeof rawOut?.id === "string" && rawOut.id.trim()) ||
+      AGY_TASK_ID_FIELD_RE.exec(resultText)?.[1]?.trim();
+    register(explicitId || `schedule:${toolCallId}`, {
+      startedAt: Date.now(),
+      kind: "schedule",
+      recurring: cron && input.MaxIterations !== 1,
+      syntheticId: !explicitId,
+    });
+    return;
+  }
+
+  if (nativeName === "invoke_subagent") {
+    const explicitId =
+      (typeof rawOut?.conversationId === "string" &&
+        rawOut.conversationId.trim()) ||
+      AGY_UUID_RE.exec(resultText)?.[0];
+    register(explicitId || `subagent:${toolCallId}`, {
+      startedAt: Date.now(),
+      kind: "subagent",
+      syntheticId: !explicitId,
+    });
+    return;
+  }
+
+  if (nativeName === "manage_task") {
+    const action = input.Action ?? input.action;
+    const taskId = input.TaskId ?? input.taskId;
+    if (action === "kill" && typeof taskId === "string") {
+      deleteMatchingTaskKey(units, taskId);
+    }
+    return;
+  }
+
+  if (nativeName === "manage_subagents") {
+    const action = input.Action ?? input.action;
+    if (action === "kill_all") {
+      for (const [key, unit] of units) {
+        if (unit.kind === "subagent") units.delete(key);
+      }
+      return;
+    }
+    const ids = input.ConversationIds ?? input.conversationIds;
+    if (action === "kill" && Array.isArray(ids)) {
+      for (const id of ids) {
+        if (typeof id === "string") deleteMatchingTaskKey(units, id);
+      }
+    }
+  }
+}
+
+function reconcileAgyBackgroundUnitsFromSystemMessages(
+  messages: readonly AgySystemAssignment[],
+  units: Map<string, AgyBackgroundUnit>,
+  protectedKeys?: ReadonlySet<string>,
+): void {
+  if (units.size === 0 || messages.length === 0) return;
+  for (const msg of messages) {
+    if (msg.isSwarmDoorbell) continue;
+    let matched = false;
+    const sender = msg.sender?.trim();
+    for (const [key, unit] of [...units.entries()]) {
+      if (unit.syntheticId || protectedKeys?.has(key)) continue;
+      const matchesSender =
+        Boolean(sender) &&
+        (sender === key ||
+          sender?.endsWith(`/${key}`) ||
+          key.endsWith(`/${sender}`));
+      if (matchesSender || msg.text.includes(key)) {
+        matched = true;
+        if (!unit.recurring) units.delete(key);
+      }
+    }
+    if (!matched) {
+      // One-shot timers or background tasks without an echoed ID wake via a
+      // generic system message; retire the oldest synthetic non-recurring unit.
+      for (const [key, unit] of units) {
+        if (unit.syntheticId && !unit.recurring && !protectedKeys?.has(key)) {
+          units.delete(key);
+          break;
+        }
+      }
+    }
+  }
 }
 
 interface AgySessionState {
@@ -386,8 +617,18 @@ interface AgySessionState {
   toolSeen: Map<string, { name: string; input: string }>;
   /** Calls reported started and not yet completed or failed, with start time. */
   openCalls: Map<string, number>;
+  /**
+   * Background commands, timers (`schedule`), and subagents (`invoke_subagent`)
+   * whose initial ACP tool call already returned `"completed"`, while their
+   * asynchronous wake-up (`<SYSTEM_MESSAGE>`) is still pending.
+   */
+  backgroundUnits: Map<string, AgyBackgroundUnit>;
+  /** Calls cancelled in raw JSON-RPC frames (dropped by ACP schema validation). */
+  cancelledCalls: Set<string>;
   /** When the last turn ended; straggling text is dropped right after. */
   turnEndedAt: number;
+  /** Newest transcript step when the last turn ended, used to spot early wake-ups inside straggler grace. */
+  turnEndStep: number | null;
   /**
    * A turn agy started on its own (background task or timer wake-up). No
    * prompt owns it, so its end is read from the transcript.
@@ -450,10 +691,12 @@ export class AgyProvider implements AgentProvider {
     at: number;
     models: ModelInfo[];
     authenticated: boolean;
+    identity: AgyAccountIdentity;
   };
   private catalogInFlight?: Promise<{
     models: ModelInfo[];
     authenticated: boolean;
+    identity: AgyAccountIdentity;
   }>;
 
   constructor(config: AgyProviderConfig = {}) {
@@ -469,29 +712,59 @@ export class AgyProvider implements AgentProvider {
     return (await this.getAuthStatus()).authenticated;
   }
 
+  /** Latest cached account email / display name / plan from `GetUserStatus`. */
+  getAccountIdentity(): AgyAccountIdentity {
+    return (
+      this.catalog?.identity ?? {
+        email: null,
+        name: null,
+        plan: null,
+      }
+    );
+  }
+
   /**
    * agy keeps its credentials in the OS keyring, which Yep never reads.
-   * `agy models` is sign-in gated, so one probe yields both the auth state
-   * and the model catalog.
+   * Probing `GetUserStatus` on the warm Language Server (with `agy models`
+   * fallback) yields auth state, account identity, and the model catalog in
+   * one shot.
    */
   async getAuthStatus(): Promise<AuthStatus> {
     if (!(await this.isInstalled())) {
       return { installed: false, authenticated: false, enabled: false };
     }
-    // Stale-while-revalidate: provider listings must not wait on `agy models`
-    // (a network round trip) except the very first time.
-    const { authenticated } = this.catalog
+    // Stale-while-revalidate: provider listings must not wait on a network
+    // round trip except the very first time.
+    const { authenticated, identity } = this.catalog
       ? this.cachedCatalogAndRefresh()
       : await this.loadCatalog();
-    return { installed: true, authenticated, enabled: authenticated };
+    const user =
+      authenticated && (identity.email || identity.name)
+        ? {
+            ...(identity.email ? { email: identity.email } : {}),
+            ...(identity.name ? { name: identity.name } : {}),
+          }
+        : undefined;
+    return {
+      installed: true,
+      authenticated,
+      enabled: authenticated,
+      ...(user ? { user } : {}),
+    };
   }
 
   /**
-   * Drop the cached sign-in state and probe `agy models` again. Used after a
-   * Yep-driven sign-in or sign-out changed the keyring.
+   * Drop the cached sign-in state and probe again. Pass `closePool: true`
+   * after a Yep-driven sign-in or sign-out so the warm Language Server reloads
+   * keyring credentials; normal UI refreshes reuse the warm pool (~15 ms).
    */
-  async refreshAuthStatus(): Promise<boolean> {
+  async refreshAuthStatus(
+    options: { closePool?: boolean } = {},
+  ): Promise<boolean> {
     this.catalog = undefined;
+    if (options.closePool) {
+      await closeAgyLanguageServerPool().catch(() => undefined);
+    }
     if (this.catalogInFlight) await this.catalogInFlight.catch(() => undefined);
     this.catalog = undefined;
     return (await this.loadCatalog()).authenticated;
@@ -516,6 +789,7 @@ export class AgyProvider implements AgentProvider {
   private cachedCatalogAndRefresh(): {
     models: ModelInfo[];
     authenticated: boolean;
+    identity: AgyAccountIdentity;
   } {
     const cached = this.catalog;
     if (!cached) throw new Error("Antigravity catalog is not loaded");
@@ -528,6 +802,7 @@ export class AgyProvider implements AgentProvider {
   private loadCatalog(): Promise<{
     models: ModelInfo[];
     authenticated: boolean;
+    identity: AgyAccountIdentity;
   }> {
     const cached = this.catalog;
     if (cached && this.isCatalogFresh(cached)) return Promise.resolve(cached);
@@ -544,12 +819,104 @@ export class AgyProvider implements AgentProvider {
     return this.catalogInFlight;
   }
 
+  private async probeCatalogViaLanguageServer(agyPath: string): Promise<{
+    models: ModelInfo[];
+    authenticated: boolean;
+    identity: AgyAccountIdentity;
+  } | null> {
+    const pool = getAgyLanguageServerPool();
+    try {
+      const [{ data: statusBody }, authOutcome] = await Promise.all([
+        pool.call(agyPath, "GetUserStatus", {}),
+        pool.call(agyPath, "GetAuthStatus", {}).catch(() => null),
+      ]);
+      const authRecord = isRecord(authOutcome?.data) ? authOutcome.data : null;
+      const authResult = isRecord(authRecord?.authResult)
+        ? authRecord.authResult
+        : null;
+      const explicitAuthValid = authResult
+        ? (authResult.hasValidAuth ?? authResult.has_valid_auth)
+        : undefined;
+      const authExplicitlyInvalid =
+        explicitAuthValid === false ||
+        (authResult !== null && Object.keys(authResult).length === 0);
+      if (authExplicitlyInvalid) {
+        await pool.close().catch(() => undefined);
+        const upstreamFailure = getAgyUpstreamFailure();
+        return {
+          models: this.catalog?.models ?? AGY_FALLBACK_MODELS,
+          authenticated: upstreamFailure
+            ? (this.catalog?.authenticated ?? true)
+            : false,
+          identity: upstreamFailure
+            ? (this.catalog?.identity ?? {
+                email: null,
+                name: null,
+                plan: null,
+              })
+            : { email: null, name: null, plan: null },
+        };
+      }
+      const rows = parseAgyUserStatusModels(statusBody);
+      if (rows.length === 0) return null;
+      return {
+        models: buildAgyModelCatalog(rows),
+        authenticated: true,
+        identity: parseAgyUserStatusIdentity(statusBody),
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (
+        /please sign in|not logged in|not signed in|authentication required/i.test(
+          message,
+        )
+      ) {
+        await pool.close().catch(() => undefined);
+        const upstreamFailure = getAgyUpstreamFailure();
+        return {
+          models: this.catalog?.models ?? AGY_FALLBACK_MODELS,
+          authenticated: upstreamFailure
+            ? (this.catalog?.authenticated ?? true)
+            : false,
+          identity: upstreamFailure
+            ? (this.catalog?.identity ?? {
+                email: null,
+                name: null,
+                plan: null,
+              })
+            : { email: null, name: null, plan: null },
+        };
+      }
+      log.debug(
+        { err: error },
+        "Antigravity Language Server catalog probe failed; falling back to `agy models`",
+      );
+      return null;
+    }
+  }
+
   private async probeCatalog(): Promise<{
     models: ModelInfo[];
     authenticated: boolean;
+    identity: AgyAccountIdentity;
   }> {
+    const emptyIdentity: AgyAccountIdentity = {
+      email: null,
+      name: null,
+      plan: null,
+    };
     const agyPath = await this.findAgyPath();
-    if (!agyPath) return { models: AGY_FALLBACK_MODELS, authenticated: false };
+    if (!agyPath) {
+      return {
+        models: AGY_FALLBACK_MODELS,
+        authenticated: false,
+        identity: emptyIdentity,
+      };
+    }
+
+    const lsResult = await this.probeCatalogViaLanguageServer(agyPath);
+    if (lsResult) return lsResult;
+
     try {
       const { stdout } = await execFileAsync(agyPath, ["models"], {
         timeout: MODELS_TIMEOUT_MS,
@@ -557,10 +924,17 @@ export class AgyProvider implements AgentProvider {
         env: { ...process.env, ...(await agySpawnEnv(agyPath)) },
       });
       const models = buildAgyModelCatalog(parseAgyModelsOutput(stdout));
-      if (models.length > 0) return { models, authenticated: true };
+      if (models.length > 0) {
+        return {
+          models,
+          authenticated: true,
+          identity: this.catalog?.identity ?? emptyIdentity,
+        };
+      }
       return {
         models: this.catalog?.models ?? AGY_FALLBACK_MODELS,
         authenticated: false,
+        identity: emptyIdentity,
       };
     } catch (error) {
       const output = isRecord(error)
@@ -581,6 +955,10 @@ export class AgyProvider implements AgentProvider {
           signedOut && !upstreamFailure
             ? false
             : (this.catalog?.authenticated ?? Boolean(upstreamFailure)),
+        identity:
+          signedOut && !upstreamFailure
+            ? emptyIdentity
+            : (this.catalog?.identity ?? emptyIdentity),
       };
     }
   }
@@ -596,7 +974,10 @@ export class AgyProvider implements AgentProvider {
       toolNames: new Map(),
       toolSeen: new Map(),
       openCalls: new Map(),
+      backgroundUnits: new Map(),
+      cancelledCalls: new Set(),
       turnEndedAt: 0,
+      turnEndStep: null,
       agentTurn: null,
       model: options.model,
       reasoningEffort: options.reasoningEffort,
@@ -682,6 +1063,8 @@ export class AgyProvider implements AgentProvider {
         const cutoff = Date.now() - AGY_BACKGROUND_WORK_MAX_AGE_MS;
         for (const startedAt of state.openCalls.values())
           if (startedAt >= cutoff) return true;
+        for (const unit of state.backgroundUnits.values())
+          if (unit.startedAt >= cutoff) return true;
         if (
           state.sessionId &&
           hasActiveAgySwarmWorkersSync(
@@ -826,9 +1209,10 @@ export class AgyProvider implements AgentProvider {
         this.handleElicitation(request, options, signal),
       );
       target.setExtensionRequestCallback(async () => ({}));
-      target.setRawMessageObserver((frame) =>
-        recordAgyToolNames(frame, state.toolNames),
-      );
+      target.setRawMessageObserver((frame) => {
+        recordAgyToolNames(frame, state.toolNames);
+        recordAgyCancelledCalls(frame, state.openCalls, state.cancelledCalls);
+      });
     };
 
     try {
@@ -867,15 +1251,46 @@ export class AgyProvider implements AgentProvider {
         editFork?.kind === "fresh" ? undefined : options.resumeSessionId;
       if (editFork?.kind === "fork") {
         // Source-preserving edit: copy the history before the edited prompt
-        // into a new conversation, then continue there.
-        const forkedSessionId = await forkAgyConversation({
-          agyPath,
-          cwd: options.cwd,
-          env: await agySpawnEnv(agyPath),
-          sourceSessionId: editFork.sourceSessionId,
-          forkAtStepIndex: editFork.forkAtStepIndex,
-          signal,
-        });
+        // into a new conversation, then continue there. When a warm `agy acp`
+        // client for this workspace is already booted, fork directly on its
+        // embedded Language Server (~50 ms) instead of spawning a second CLI.
+        const warmServer = warmClient
+          ? getAgyClientLanguageServer(client)
+          : null;
+        let forkedSessionId: string;
+        if (warmServer && client.isAlive()) {
+          try {
+            forkedSessionId = await forkAgyConversationOnServer(warmServer, {
+              sourceSessionId: editFork.sourceSessionId,
+              forkAtStepIndex: editFork.forkAtStepIndex,
+              signal,
+            });
+          } catch (error) {
+            if (
+              signal.aborted ||
+              (client.isAlive() && !isAgyLocalConnectionError(error))
+            ) {
+              throw error;
+            }
+            forkedSessionId = await forkAgyConversation({
+              agyPath,
+              cwd: options.cwd,
+              env: await agySpawnEnv(agyPath),
+              sourceSessionId: editFork.sourceSessionId,
+              forkAtStepIndex: editFork.forkAtStepIndex,
+              signal,
+            });
+          }
+        } else {
+          forkedSessionId = await forkAgyConversation({
+            agyPath,
+            cwd: options.cwd,
+            env: await agySpawnEnv(agyPath),
+            sourceSessionId: editFork.sourceSessionId,
+            forkAtStepIndex: editFork.forkAtStepIndex,
+            signal,
+          });
+        }
         unannouncedForkId = forkedSessionId;
         resumeId = forkedSessionId;
       }
@@ -973,7 +1388,7 @@ export class AgyProvider implements AgentProvider {
             if (pendingMessage === next) arrived = result;
           });
         }
-        if (!this.hasAgentWork(updateQueue, state)) {
+        if (!(await this.hasAgentWork(updateQueue, state, transcriptPath))) {
           const woke = await Promise.race([
             pendingMessage.then((result) => ({ result })),
             new Promise<null>((resolve) => {
@@ -1000,6 +1415,11 @@ export class AgyProvider implements AgentProvider {
             state.promptActive = false;
             state.prompt = null;
             state.turnEndedAt = Date.now();
+            state.turnEndStep =
+              state.backgroundUnits.size > 0
+                ? ((await readAgyTranscriptTail(transcriptPath))?.stepIndex ??
+                  null)
+                : null;
           }
           continue;
         }
@@ -1041,6 +1461,11 @@ export class AgyProvider implements AgentProvider {
           state.prompt = null;
           state.agentTurn = null;
           state.turnEndedAt = Date.now();
+          state.turnEndStep =
+            state.backgroundUnits.size > 0
+              ? ((await readAgyTranscriptTail(transcriptPath))?.stepIndex ??
+                null)
+              : null;
         }
       }
     } catch (error) {
@@ -1181,8 +1606,23 @@ export class AgyProvider implements AgentProvider {
     // running in the background; after a cancel, refusal or failure they
     // will never report back, so they must not count as background work.
     const turnCalls = new Set<string>();
+    const turnCallNames = new Map<string, string>();
+    const turnBackgroundUnits = new Set<string>();
     const dropTurnCalls = () => {
       for (const id of turnCalls) state.openCalls.delete(id);
+      for (const key of turnBackgroundUnits) state.backgroundUnits.delete(key);
+    };
+    const dropNonBackgroundTurnCalls = () => {
+      for (const id of turnCalls) {
+        const name = turnCallNames.get(id);
+        if (
+          name &&
+          name !== "tool" &&
+          !AGY_BACKGROUND_CAPABLE_TOOLS.has(name)
+        ) {
+          state.openCalls.delete(id);
+        }
+      }
     };
 
     const flushThinking = function* (): Generator<SDKMessage> {
@@ -1282,12 +1722,55 @@ export class AgyProvider implements AgentProvider {
           update.sessionUpdate === "tool_call" ||
           update.sessionUpdate === "tool_call_update"
         ) {
-          if (update.status === "completed" || update.status === "failed") {
+          const nativeName = agyNativeToolName(update, state.toolNames);
+          if (nativeName && nativeName !== "tool") {
+            turnCallNames.set(update.toolCallId, nativeName);
+          }
+          const startedAtMs = state.openCalls.get(update.toolCallId);
+          const status = update.status as string | undefined;
+          if (
+            status === "completed" ||
+            status === "failed" ||
+            isAgyCancelledCallStatus(status)
+          ) {
             state.openCalls.delete(update.toolCallId);
-          } else if (!state.openCalls.has(update.toolCallId)) {
+            if (status === "completed") {
+              const resolvedName =
+                turnCallNames.get(update.toolCallId) ??
+                seen.get(update.toolCallId)?.name ??
+                nativeName;
+              const rawInput =
+                agyToolRawInput(update) ??
+                parseSeenInput(seen.get(update.toolCallId)?.input);
+              recordAgyBackgroundUnitOnCompletion(
+                update.toolCallId,
+                resolvedName,
+                rawInput,
+                update,
+                state.backgroundUnits,
+                turnBackgroundUnits,
+              );
+            }
+          } else if (
+            !state.openCalls.has(update.toolCallId) &&
+            !state.cancelledCalls.has(update.toolCallId)
+          ) {
             state.openCalls.set(update.toolCallId, Date.now());
             turnCalls.add(update.toolCallId);
           }
+          const converted = convertAgyUpdate(
+            update,
+            sessionId,
+            seen,
+            state.toolNames,
+            startedAtMs,
+          );
+          if (converted.length > 0) {
+            yield* flushThinking();
+            yield* flushText();
+            yield* converted;
+          }
+          continue;
         }
         const converted = convertAgyUpdate(
           update,
@@ -1319,6 +1802,20 @@ export class AgyProvider implements AgentProvider {
       if (!agentTurn || signal.aborted) return;
       if (!agentSettled && !agentTurn.cancelled) return;
       if (agentTurn.cancelled) dropTurnCalls();
+      else {
+        dropNonBackgroundTurnCalls();
+        if (state.backgroundUnits.size > 0) {
+          const sysMessages = await readAgyRecentSystemMessages(
+            transcriptPath,
+            state.turnEndStep,
+          );
+          reconcileAgyBackgroundUnitsFromSystemMessages(
+            sysMessages,
+            state.backgroundUnits,
+            turnBackgroundUnits,
+          );
+        }
+      }
       yield {
         type: "result",
         session_id: sessionId,
@@ -1331,6 +1828,20 @@ export class AgyProvider implements AgentProvider {
       const result = await owner.promise;
       if (result.stopReason === "cancelled" || result.stopReason === "refusal")
         dropTurnCalls();
+      else {
+        dropNonBackgroundTurnCalls();
+        if (state.backgroundUnits.size > 0) {
+          const sysMessages = await readAgyRecentSystemMessages(
+            transcriptPath,
+            state.turnEndStep,
+          );
+          reconcileAgyBackgroundUnitsFromSystemMessages(
+            sysMessages,
+            state.backgroundUnits,
+            turnBackgroundUnits,
+          );
+        }
+      }
       if (result.stopReason === "refusal") {
         yield {
           type: "error",
@@ -1403,11 +1914,28 @@ export class AgyProvider implements AgentProvider {
    * a turn that just ended (agy can resolve the prompt before its last
    * chunks). True when real work is left, i.e. agy started a turn itself.
    */
-  private hasAgentWork(
+  private async hasAgentWork(
     updateQueue: SessionNotification[],
     state: AgySessionState,
-  ): boolean {
-    const inGrace = Date.now() - state.turnEndedAt < AGY_STRAGGLER_GRACE_MS;
+    transcriptPath: string,
+  ): Promise<boolean> {
+    let inGrace = Date.now() - state.turnEndedAt < AGY_STRAGGLER_GRACE_MS;
+    if (
+      inGrace &&
+      state.backgroundUnits.size > 0 &&
+      updateQueue.some(
+        (n) => n.sessionId === state.sessionId && isAgyTextUpdate(n),
+      )
+    ) {
+      const wakeMessages = await readAgyRecentSystemMessages(
+        transcriptPath,
+        state.turnEndStep,
+      );
+      if (wakeMessages.length > 0) {
+        inGrace = false;
+        state.turnEndedAt = 0;
+      }
+    }
     for (let index = 0; index < updateQueue.length; ) {
       const notification = updateQueue[index];
       const update = notification?.update;

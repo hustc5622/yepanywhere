@@ -28,6 +28,10 @@ export interface AgyAccountResponse {
   /** Absolute path of the agy binary Yep uses, when installed. */
   agyPath: string | null;
   login: AgyLoginState | null;
+  /** Signed-in account email from Language Server `GetUserStatus`, when available. */
+  email?: string | null;
+  /** Signed-in subscription tier name (e.g. "Google AI Ultra"), when available. */
+  plan?: string | null;
 }
 
 /**

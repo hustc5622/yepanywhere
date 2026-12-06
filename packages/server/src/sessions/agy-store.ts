@@ -41,6 +41,7 @@ import {
   canonicalizeAgyToolName,
   cleanAgyToolOutput,
   normalizeAgyToolArguments,
+  parseAgyAskQuestionDetails,
   readAgyToolTiming,
 } from "./agy-tools.js";
 
@@ -281,7 +282,7 @@ export function agySessionIdFromWatchPath(filePath: string): string | null {
 }
 
 const CALL_ID_FALLBACK_RE = /call_\d{6,}/g;
-const CALL_ID_PREFIXES = ["call_", "toolu_"] as const;
+const CALL_ID_PREFIXES = ["call_", "toolu_", "fc_", "chatcmpl-tool-"] as const;
 const CALL_ID_CACHE_LIMIT = 32;
 
 interface CachedStepCallIds {
@@ -298,6 +299,23 @@ function isCallIdByte(byte: number): boolean {
     (byte >= 0x61 && byte <= 0x7a) || // a-z
     byte === 0x5f || // _
     byte === 0x2d // -
+  );
+}
+
+function isLikelyAgyCallId(candidate: string, prefix: string): boolean {
+  const suffix = candidate.slice(prefix.length);
+  if (suffix.length < 4) return false;
+  // Real ACP/provider call ids always carry digits (`call_183746...`,
+  // `toolu_01...`, `call_01AbCd...`), or a long mixed-case base62 token.
+  // Reject snake_case/lowercase identifiers such as agy's own tool name
+  // `call_mcp_tool` that share the `call_` prefix in the same protobuf blob.
+  if (/\d/.test(suffix)) return true;
+  return (
+    suffix.length >= 16 &&
+    /[A-Z]/.test(suffix) &&
+    /[a-z]/.test(suffix) &&
+    !suffix.includes("_") &&
+    !suffix.includes("-")
   );
 }
 
@@ -318,10 +336,7 @@ export function extractAgyPayloadCallIds(value: unknown): string[] {
         : null;
   if (!bytes || bytes.length === 0) return [];
   const text = bytes.toString("latin1");
-  const ids: string[] = [];
-  const add = (id: string) => {
-    if (id && !ids.includes(id)) ids.push(id);
-  };
+  const matched: Array<{ at: number; id: string }> = [];
   for (const prefix of CALL_ID_PREFIXES) {
     let from = 0;
     while (from < text.length) {
@@ -343,7 +358,10 @@ export function extractAgyPayloadCallIds(value: unknown): string[] {
             }
           }
           if (valid) {
-            add(text.slice(at, at + declaredLen));
+            const candidate = text.slice(at, at + declaredLen);
+            if (isLikelyAgyCallId(candidate, prefix)) {
+              matched.push({ at, id: candidate });
+            }
             from = at + declaredLen;
             continue;
           }
@@ -352,17 +370,18 @@ export function extractAgyPayloadCallIds(value: unknown): string[] {
       from = at + prefix.length;
     }
   }
-  for (const match of text.matchAll(CALL_ID_FALLBACK_RE)) {
-    const candidate = match[0];
-    if (
-      !ids.some(
-        (existing) =>
-          existing === candidate ||
-          (existing.startsWith(candidate) &&
-            existing.length > candidate.length),
-      )
-    ) {
-      add(candidate);
+  matched.sort((a, b) => a.at - b.at);
+  const ids: string[] = [];
+  const add = (id: string) => {
+    if (id && !ids.includes(id)) ids.push(id);
+  };
+  for (const entry of matched) add(entry.id);
+  // Only fall back to bare regex scanning when no length-prefixed protobuf id
+  // was found, so embedded `call_<digits>` text inside tool arguments/outputs
+  // cannot pollute real protobuf steps.
+  if (ids.length === 0) {
+    for (const match of text.matchAll(CALL_ID_FALLBACK_RE)) {
+      add(match[0]);
     }
   }
   return ids;
@@ -528,6 +547,47 @@ export function isAgyYieldStep(
   );
 }
 
+export interface AgyTranscriptMeta {
+  /** Final planner step yielded via a completed `swarm_wait` tool result. */
+  yieldedBySwarmWait: boolean;
+  /** Unyielded tail ends on an explicitly cancelled/aborted tool result. */
+  cancelledTail: boolean;
+}
+
+const AGY_CANCELLED_OUTPUT_RE =
+  /\b(?:tool execution was cancel+ed|cancel+ed by user|operation was? aborted|request was cancel+ed|user (?:cancelled|canceled|aborted))\b/iu;
+
+const agyTranscriptMetaBySession = new WeakMap<
+  PiSessionContent,
+  AgyTranscriptMeta
+>();
+
+export function getAgyTranscriptMeta(
+  session: PiSessionContent,
+): AgyTranscriptMeta | undefined {
+  return agyTranscriptMetaBySession.get(session);
+}
+
+export function isAgyTranscriptCancelled(
+  steps: readonly AgyTranscriptStep[],
+): boolean {
+  if (steps.length === 0 || isAgyTranscriptYielded(steps)) return false;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i];
+    if (!step) continue;
+    if (step.type === "GENERIC") {
+      if (step.status === "CANCELED" || step.status === "CANCELLED") {
+        return true;
+      }
+      const body = `${step.error ?? ""}\n${step.content ?? ""}`;
+      if (AGY_CANCELLED_OUTPUT_RE.test(body)) return true;
+      continue;
+    }
+    break;
+  }
+  return false;
+}
+
 /**
  * Whether the tail of a parsed transcript step list has yielded control:
  * either the final step is `isAgyYieldStep`, or the final tool batch included
@@ -597,6 +657,41 @@ export async function readAgyTranscriptTail(
     }
   } catch {
     return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Read `<SYSTEM_MESSAGE>` wake-ups appended after `afterStepIndex` from the
+ * tail of an agy transcript so completed background tasks/timers/subagents
+ * can retire their pending background keepalive entries.
+ */
+export async function readAgyRecentSystemMessages(
+  transcriptPath: string,
+  afterStepIndex: number | null,
+  maxBytes = 256 * 1024,
+): Promise<AgySystemAssignment[]> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(transcriptPath, "r");
+    const { size } = await handle.stat();
+    if (size === 0) return [];
+    const length = Math.min(size, maxBytes);
+    const buffer = Buffer.alloc(length);
+    await handle.read(buffer, 0, length, size - length);
+    let text = buffer.toString("utf8");
+    if (length < size) text = text.slice(text.indexOf("\n") + 1);
+    return parseAgyTranscriptSteps(text).flatMap((step) => {
+      if (step.type !== "SYSTEM_MESSAGE") return [];
+      if (afterStepIndex !== null && step.stepIndex <= afterStepIndex) {
+        return [];
+      }
+      const parsed = readAgySystemAssignment(step.content);
+      return parsed ? [parsed] : [];
+    });
+  } catch {
+    return [];
   } finally {
     await handle?.close().catch(() => undefined);
   }
@@ -781,8 +876,15 @@ export async function buildAgyPiSession(
   };
 
   /** Calls of the latest planner step still waiting for their result step. */
-  let pending: Array<{ id: string; name: string }> = [];
-  const callNames = new Map<string, string>();
+  let pending: Array<{
+    id: string;
+    name: string;
+    normalizedArgs: Record<string, unknown>;
+  }> = [];
+  const callMeta = new Map<
+    string,
+    { name: string; normalizedArgs: Record<string, unknown> }
+  >();
   let lastTimestamp = header.createdAtMs || Date.now();
 
   for (let index = 0; index < steps.length; index++) {
@@ -832,17 +934,64 @@ export async function buildAgyPiSession(
         if (step.content?.trim()) {
           blocks.push({ type: "text", text: step.content });
         }
-        const ids = callIds.get(step.stepIndex) ?? [];
-        pending = step.toolCalls.map((call, index) => {
-          const id = ids[index] ?? `agy-call-${step.stepIndex}-${index}`;
-          callNames.set(id, call.name);
+        let ids = [...(callIds.get(step.stepIndex) ?? [])];
+        if (step.toolCalls.length > 0 && ids.length !== step.toolCalls.length) {
+          // Collect ACP call ids recorded on the immediately following GENERIC
+          // result steps. This recovers ids omitted on PLANNER_RESPONSE and
+          // filters out stray `call_<digits>` literals inside tool arguments.
+          const followingIds: string[] = [];
+          for (
+            let lookahead = index + 1;
+            lookahead < steps.length;
+            lookahead++
+          ) {
+            const next = steps[lookahead];
+            if (!next) continue;
+            if (next.type === "GENERIC") {
+              const nextId = callIds.get(next.stepIndex)?.[0];
+              if (
+                nextId &&
+                !followingIds.includes(nextId) &&
+                !callMeta.has(nextId)
+              ) {
+                followingIds.push(nextId);
+              }
+              continue;
+            }
+            if (next.type === "SYSTEM_MESSAGE") continue;
+            break;
+          }
+          if (ids.length > step.toolCalls.length && followingIds.length > 0) {
+            const followingSet = new Set(followingIds);
+            const aligned = ids.filter((id) => followingSet.has(id));
+            if (aligned.length >= step.toolCalls.length) {
+              ids = aligned;
+            } else if (followingIds.length === step.toolCalls.length) {
+              ids = followingIds;
+            }
+          }
+          if (ids.length < step.toolCalls.length) {
+            for (const nextId of followingIds) {
+              if (ids.length >= step.toolCalls.length) break;
+              if (!ids.includes(nextId)) ids.push(nextId);
+            }
+          }
+        }
+        pending = step.toolCalls.map((call, toolIndex) => {
+          const id =
+            ids[toolIndex] ?? `agy-call-${step.stepIndex}-${toolIndex}`;
+          const normalizedArgs = normalizeAgyToolArguments(
+            call.name,
+            call.args,
+          );
+          callMeta.set(id, { name: call.name, normalizedArgs });
           blocks.push({
             type: "toolCall",
             id,
             name: canonicalizeAgyToolName(call.name, call.args),
-            arguments: normalizeAgyToolArguments(call.name, call.args),
+            arguments: normalizedArgs,
           });
-          return { id, name: call.name };
+          return { id, name: call.name, normalizedArgs };
         });
         if (blocks.length === 0) break;
         const message: PiAssistantMessage = {
@@ -862,17 +1011,29 @@ export async function buildAgyPiSession(
         let call = ownId
           ? pending.find((candidate) => candidate.id === ownId)
           : undefined;
-        if (!call && ownId && callNames.has(ownId)) {
-          call = { id: ownId, name: callNames.get(ownId) ?? "tool" };
+        if (!call && ownId && callMeta.has(ownId)) {
+          const known = callMeta.get(ownId);
+          call = {
+            id: ownId,
+            name: known?.name ?? "tool",
+            normalizedArgs: known?.normalizedArgs ?? {},
+          };
         }
         call ??= pending[0];
         if (!call) break;
         pending = pending.filter((candidate) => candidate !== call);
-        const failed = step.status === "ERROR";
+        const failed =
+          step.status === "ERROR" ||
+          step.status === "CANCELED" ||
+          step.status === "CANCELLED";
         const raw = failed
           ? (step.error ?? step.content ?? "")
           : (step.content ?? "");
         const text = cleanAgyToolOutput(raw);
+        const questionDetails =
+          call.name === "ask_question"
+            ? parseAgyAskQuestionDetails(call.normalizedArgs, text, failed)
+            : undefined;
         const images: PiImageContent[] = [];
         if (!failed) {
           for (const media of step.media) {
@@ -901,6 +1062,7 @@ export async function buildAgyPiSession(
           ...(timing.durationMs !== undefined
             ? { durationMs: timing.durationMs }
             : {}),
+          ...(questionDetails ? { details: questionDetails } : {}),
         });
         break;
       }
@@ -960,7 +1122,7 @@ export async function buildAgyPiSession(
   }
 
   const firstTimestamp = entries[0]?.timestamp;
-  return {
+  const session: PiSessionContent = {
     header: {
       type: "session",
       id: header.sessionId,
@@ -972,6 +1134,14 @@ export async function buildAgyPiSession(
     entries,
     activeEntries: entries,
   };
+  const lastStep = steps.at(-1);
+  agyTranscriptMetaBySession.set(session, {
+    yieldedBySwarmWait:
+      Boolean(lastStep && !isAgyYieldStep(lastStep)) &&
+      isAgyTranscriptYielded(steps),
+    cancelledTail: isAgyTranscriptCancelled(steps),
+  });
+  return session;
 }
 
 export async function readAgyTranscript(

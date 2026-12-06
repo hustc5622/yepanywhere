@@ -1260,11 +1260,16 @@ export function convertPiSession(
           );
         }
         const content = piToolResultContent(message);
+        const structuredDetails =
+          isRecord(message.details) && Array.isArray(message.details.questions)
+            ? message.details
+            : undefined;
         messages.push({
           uuid: entry.id,
           parentUuid: entry.parentId,
           type: "user",
           tool_use_id: message.toolCallId,
+          ...(structuredDetails ? { toolUseResult: structuredDetails } : {}),
           message: {
             role: "user",
             content: [

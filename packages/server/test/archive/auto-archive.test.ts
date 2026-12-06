@@ -17,6 +17,15 @@ describe("auto archive guards", () => {
     ).toBe(true);
   });
 
+  it("skips sessions pinned in the provider's own app even when Yep unpinned them", () => {
+    expect(
+      shouldSkipAutoArchiveForPinnedSession(
+        { isStarred: false, isProviderPinned: true },
+        { isStarred: false },
+      ),
+    ).toBe(true);
+  });
+
   it("allows unpinned sessions to be auto-archived", () => {
     expect(
       shouldSkipAutoArchiveForPinnedSession({ isStarred: false }, undefined),

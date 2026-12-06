@@ -14,6 +14,7 @@ import {
   type AgyLoginService,
   getAgyLoginService,
 } from "../sdk/providers/agy-login.js";
+import { closeAgyLanguageServerPool } from "../sdk/providers/agy-ls-pool.js";
 import {
   closeAllAgyWarmClients,
   warmAgyClient,
@@ -43,8 +44,9 @@ interface ProviderRouteDeps {
   runtimeController?: RuntimeController;
   /** Test seam for Antigravity sign-in. */
   agyLogin?: AgyLoginService;
-  /** Test seam for Antigravity quota (`agy -p /usage`). */
-  agyUsage?: Pick<AgyUsageService, "getUsage">;
+  /** Test seam for Antigravity quota (embedded LS RPC / `agy -p /usage`). */
+  agyUsage?: Pick<AgyUsageService, "getUsage"> &
+    Partial<Pick<AgyUsageService, "invalidate">>;
   getCursorAccount?: (options: {
     fresh?: boolean;
   }) => Promise<CursorAccountResponse>;
@@ -152,11 +154,14 @@ export function createProvidersRoutes(deps: ProviderRouteDeps = {}): Hono {
   });
 
   const closeAgyWarm = async () => {
-    if (deps.runtimeController?.mode === "external") {
-      await deps.runtimeController.closeAgyWarm?.().catch(() => undefined);
-    } else {
-      await closeAllAgyWarmClients().catch(() => undefined);
-    }
+    const usageService = deps.agyUsage ?? getAgyUsageService();
+    await Promise.all([
+      deps.runtimeController?.mode === "external"
+        ? deps.runtimeController.closeAgyWarm?.().catch(() => undefined)
+        : closeAllAgyWarmClients().catch(() => undefined),
+      usageService.invalidate?.().catch(() => undefined),
+      closeAgyLanguageServerPool().catch(() => undefined),
+    ]);
   };
 
   routes.post("/agy/login/code", async (c) => {

@@ -153,12 +153,156 @@ function adaptQuestions(input: Record<string, unknown>): unknown[] {
   return raw.filter(isRecord).map((question, index) => ({
     id: `q${index + 1}`,
     question: typeof question.question === "string" ? question.question : "",
-    header: "",
+    header:
+      typeof question.header === "string" && question.header.trim()
+        ? question.header.trim()
+        : "Question",
     options: (Array.isArray(question.options) ? question.options : [])
       .filter((option): option is string => typeof option === "string")
       .map((label) => ({ label, description: "" })),
     multiSelect: question.is_multi_select === true,
   }));
+}
+
+/**
+ * Build structured `{ questions, answers }` details for a persisted agy
+ * `ask_question` tool result so `AskUserQuestionRenderer` and turn-continuation
+ * boundaries work identically on replayed transcripts and live sessions.
+ */
+export function parseAgyAskQuestionDetails(
+  normalizedArgs: Record<string, unknown> | undefined,
+  cleanedOutput: string,
+  isError: boolean,
+):
+  | {
+      questions: unknown[];
+      answers?: Record<string, string | string[]>;
+    }
+  | undefined {
+  if (isError || !normalizedArgs) return undefined;
+  const rawQuestions = normalizedArgs.questions;
+  if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) {
+    return undefined;
+  }
+  const questions = rawQuestions.filter(isRecord);
+  if (questions.length === 0) return undefined;
+
+  const answers: Record<string, string | string[]> = {};
+  const trimmed = cleanedOutput.trim();
+
+  const resolveOptionValue = (
+    question: Record<string, unknown>,
+    rawValue: string,
+  ): string => {
+    const val = rawValue.trim();
+    const options = (
+      Array.isArray(question.options) ? question.options : []
+    ).filter(isRecord);
+    if (/^\d+$/.test(val)) {
+      const idx = Number(val) - 1;
+      const opt = idx >= 0 ? options[idx] : undefined;
+      if (typeof opt?.label === "string" && opt.label) return opt.label;
+    }
+    const exact = options.find(
+      (opt) =>
+        typeof opt.label === "string" &&
+        opt.label.toLowerCase() === val.toLowerCase(),
+    );
+    return typeof exact?.label === "string" ? exact.label : val;
+  };
+
+  const assignAnswer = (
+    question: Record<string, unknown>,
+    rawAnswer: unknown,
+    otherText?: unknown,
+  ) => {
+    const key =
+      (typeof question.id === "string" && question.id) ||
+      (typeof question.question === "string" && question.question) ||
+      "";
+    if (!key) return;
+    const values: string[] = [];
+    if (Array.isArray(rawAnswer)) {
+      for (const item of rawAnswer) {
+        if (typeof item === "string" && item.trim()) {
+          values.push(resolveOptionValue(question, item));
+        }
+      }
+    } else if (typeof rawAnswer === "string" && rawAnswer.trim()) {
+      values.push(resolveOptionValue(question, rawAnswer));
+    }
+    if (typeof otherText === "string" && otherText.trim()) {
+      values.push(otherText.trim());
+    }
+    if (values.length === 0) return;
+    answers[key] =
+      question.multiSelect === true || values.length > 1
+        ? values
+        : (values[0] ?? "");
+  };
+
+  if (trimmed) {
+    const parsed = parseMaybeJson(trimmed);
+    if (isRecord(parsed)) {
+      const source = isRecord(parsed.answers) ? parsed.answers : parsed;
+      for (const q of questions) {
+        const qid = typeof q.id === "string" ? q.id : "";
+        const qText = typeof q.question === "string" ? q.question : "";
+        const rawVal =
+          (qid ? source[qid] : undefined) ??
+          (qText ? source[qText] : undefined);
+        const otherVal = qid ? source[`${qid}_other`] : undefined;
+        assignAnswer(q, rawVal, otherVal);
+      }
+    } else if (Array.isArray(parsed)) {
+      parsed.filter(isRecord).forEach((entry, idx) => {
+        const qText =
+          typeof entry.question === "string" ? entry.question.trim() : "";
+        const target =
+          questions.find(
+            (q) =>
+              typeof q.question === "string" && q.question.trim() === qText,
+          ) ?? questions[idx];
+        if (target) {
+          assignAnswer(
+            target,
+            entry.answer ?? entry.answers ?? entry.selected ?? entry.value,
+          );
+        }
+      });
+    } else {
+      // Plain-text fallback: match `Answer: ...` lines or `<question>: <answer>`
+      const answerLines = [
+        ...trimmed.matchAll(/^\s*(?:answer|selected)\s*:\s*(.+)$/gimu),
+      ]
+        .map((m) => m[1]?.trim() ?? "")
+        .filter(Boolean);
+      if (answerLines.length > 0 && answerLines.length <= questions.length) {
+        answerLines.forEach((ans, idx) => {
+          const target = questions[idx];
+          if (target) assignAnswer(target, ans);
+        });
+      } else if (questions.length === 1 && !trimmed.includes("\n")) {
+        const single = questions[0];
+        if (single) assignAnswer(single, trimmed);
+      } else {
+        for (const q of questions) {
+          const qText = typeof q.question === "string" ? q.question.trim() : "";
+          if (!qText) continue;
+          const idx = trimmed.indexOf(qText);
+          if (idx < 0) continue;
+          const after = trimmed.slice(idx + qText.length);
+          const lineMatch = /^\s*[:\n-]+\s*([^\n]+)/u.exec(after);
+          if (lineMatch?.[1]) assignAnswer(q, lineMatch[1]);
+        }
+      }
+    }
+  }
+
+  return {
+    questions,
+    ...(Object.keys(answers).length > 0 ? { answers } : {}),
+  };
 }
 
 /** UpdatePlan input from `update_steps {steps:[{title, status}]}`. */
@@ -244,18 +388,42 @@ export function normalizeAgyToolArguments(
         "Path",
         "path",
       ]);
-      const oldString =
+      let oldString =
         typeof native.Target === "string"
           ? native.Target
           : typeof native.TargetContent === "string"
             ? native.TargetContent
             : "";
-      const newString =
+      let newString =
         typeof native.Replacement === "string"
           ? native.Replacement
           : typeof native.ReplacementContent === "string"
             ? native.ReplacementContent
             : "";
+      if (!oldString && !newString) {
+        const edits = parseMaybeJson(native.Edits);
+        const pairs = (Array.isArray(edits) ? edits : []).filter(isRecord);
+        if (pairs.length > 0) {
+          oldString = pairs
+            .map((edit) =>
+              typeof edit.Target === "string"
+                ? edit.Target
+                : typeof edit.TargetContent === "string"
+                  ? edit.TargetContent
+                  : "",
+            )
+            .join("\n…\n");
+          newString = pairs
+            .map((edit) =>
+              typeof edit.Replacement === "string"
+                ? edit.Replacement
+                : typeof edit.ReplacementContent === "string"
+                  ? edit.ReplacementContent
+                  : "",
+            )
+            .join("\n…\n");
+        }
+      }
       const artifact = extractAgyUserFacingArtifact(native, { isEdit: true });
       return withCanonicalFilePath({
         ...native,

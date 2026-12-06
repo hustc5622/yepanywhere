@@ -1118,9 +1118,7 @@ export const MessageList = memo(function MessageList({
               );
             })}
             <MessageActions
-              timestamp={
-                usesLastUpdateTimestamp ? turnEndTimestamp : row.turnTimestamp
-              }
+              timestamp={turnEndTimestamp}
               timestampIsLastUpdate={usesLastUpdateTimestamp}
               durationMs={turnDurationMs}
               durationIsRunning={usesLastUpdateTimestamp && isProcessing}

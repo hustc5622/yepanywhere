@@ -191,6 +191,11 @@ export interface GlobalSessionItem {
   aiTitle?: string;
   isArchived?: boolean;
   isStarred?: boolean;
+  /**
+   * Pinned in the provider's own app (currently Cursor App). Read-only and
+   * separate from Yep's pin (`isStarred`).
+   */
+  isProviderPinned?: boolean;
   /** SSH host alias for remote execution (undefined = local) */
   executor?: string;
   /** Explicit creation owner recorded by Yep metadata. */
@@ -231,6 +236,8 @@ export interface GlobalSessionStats {
   totalCount: number;
   unreadCount: number;
   starredCount: number;
+  /** Sessions pinned in the provider's own app (e.g. Cursor App). */
+  providerPinnedCount?: number;
   archivedCount: number;
   /** Counts per provider (non-archived only) */
   providerCounts: Partial<Record<ProviderName, number>>;

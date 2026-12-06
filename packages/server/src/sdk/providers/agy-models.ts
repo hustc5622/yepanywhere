@@ -30,12 +30,115 @@ export interface AgyModelRow {
   label: string;
 }
 
+export interface AgyAccountIdentity {
+  email: string | null;
+  name: string | null;
+  plan: string | null;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function asNonEmptyText(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+/**
+ * Parse available models from `LanguageServerService/GetUserStatus`
+ * (`userStatus.cascadeModelConfigData.clientModelConfigs`), yielding the same
+ * `(slug, label)` rows as `agy models` in ~10–50 ms on a warm Language Server.
+ */
+export function parseAgyUserStatusModels(body: unknown): AgyModelRow[] {
+  const root = asRecord(body);
+  const userStatus = asRecord(root?.userStatus ?? root?.user_status);
+  const configData = asRecord(
+    userStatus?.cascadeModelConfigData ?? userStatus?.cascade_model_config_data,
+  );
+  const configs =
+    configData?.clientModelConfigs ?? configData?.client_model_configs;
+  if (!Array.isArray(configs)) return [];
+  const rows: AgyModelRow[] = [];
+  const seen = new Set<string>();
+  for (const item of configs) {
+    const record = asRecord(item);
+    if (!record) continue;
+    const slug = asNonEmptyText(record.modelId ?? record.model_id);
+    const label = asNonEmptyText(record.label);
+    if (!slug || !label) continue;
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(slug) || seen.has(slug)) continue;
+    seen.add(slug);
+    rows.push({ slug, label });
+  }
+  return rows;
+}
+
+/**
+ * Parse signed-in account email, display name, and subscription tier name
+ * from `LanguageServerService/GetUserStatus`.
+ */
+export function parseAgyUserStatusIdentity(body: unknown): AgyAccountIdentity {
+  const root = asRecord(body);
+  const userStatus = asRecord(root?.userStatus ?? root?.user_status);
+  const userTier = asRecord(userStatus?.userTier ?? userStatus?.user_tier);
+  const planStatus = asRecord(
+    userStatus?.planStatus ?? userStatus?.plan_status,
+  );
+  const planInfo = asRecord(planStatus?.planInfo ?? planStatus?.plan_info);
+  return {
+    email: asNonEmptyText(userStatus?.email),
+    name: asNonEmptyText(userStatus?.name),
+    plan:
+      asNonEmptyText(userTier?.name) ??
+      asNonEmptyText(planInfo?.planName ?? planInfo?.plan_name),
+  };
+}
+
 export function splitAgyTier(
   slug: string,
 ): { base: string; tier: AgyTier } | null {
   const match = TIER_SLUG.exec(slug);
   if (!match?.groups?.base || !match.groups.tier) return null;
   return { base: match.groups.base, tier: match.groups.tier as AgyTier };
+}
+
+/** Single-tier slugs that agy exposes verbatim in ACP `model` options. */
+const AGY_SINGLE_TIER_SLUGS = new Set(["gpt-oss-120b-medium"]);
+
+/**
+ * Normalize a persisted agy step model slug (`gemini-4-neon-high`) into the
+ * same `{ model, reasoningEffort }` pair that live ACP `init` emits, while
+ * keeping single-tier slugs (`gpt-oss-120b-medium`) intact.
+ */
+export function splitPersistedAgyModel(
+  rawModel: string | undefined,
+  existingEffort?: string,
+): { model?: string; reasoningEffort?: string } {
+  const trimmed = rawModel?.trim();
+  if (!trimmed) {
+    return existingEffort ? { reasoningEffort: existingEffort } : {};
+  }
+  if (AGY_SINGLE_TIER_SLUGS.has(trimmed)) {
+    return {
+      model: trimmed,
+      ...(existingEffort ? { reasoningEffort: existingEffort } : {}),
+    };
+  }
+  const split = splitAgyTier(trimmed);
+  if (!split) {
+    return {
+      model: trimmed,
+      ...(existingEffort ? { reasoningEffort: existingEffort } : {}),
+    };
+  }
+  return {
+    model: split.base,
+    reasoningEffort: existingEffort ?? split.tier,
+  };
 }
 
 /**

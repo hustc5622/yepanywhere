@@ -23,6 +23,7 @@ import { GoalModal } from "../components/GoalModal";
 import { ModelSwitchModal } from "../components/ModelSwitchModal";
 import { PinIcon } from "../components/PinIcon";
 import { ProcessInfoModal } from "../components/ProcessInfoModal";
+import { ProviderPinBadge } from "../components/ProviderPinBadge";
 import { ReadOnlySessionBar } from "../components/ReadOnlySessionBar";
 import { RemoteProjectIcon } from "../components/RemoteProjectIcon";
 import { SessionInspector } from "../components/SessionInspector";
@@ -2597,6 +2598,9 @@ function SessionPageContent({
                     <PinIcon size={12} />
                   </span>
                 )}
+                {session?.isProviderPinned && (
+                  <ProviderPinBadge provider={session.provider} />
+                )}
                 {loading ? (
                   <span className="session-title-skeleton" />
                 ) : isEditingTitle ? (
@@ -2791,6 +2795,10 @@ function SessionPageContent({
           messages={messages}
           renderItems={renderItems}
           isProcessing={status.owner === "self" && processState === "in-turn"}
+          latestTurnUsesUpdateTime={
+            status.owner === "external" ||
+            (status.owner === "self" && processState === "waiting-input")
+          }
           lastActivityAt={lastStreamActivityAt}
           isCompacting={
             isCompacting ||

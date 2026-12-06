@@ -402,9 +402,12 @@ function emitArchiveFileChange(
 }
 
 export function shouldSkipAutoArchiveForPinnedSession(
-  session: Pick<SessionSummary, "isStarred">,
+  session: Pick<SessionSummary, "isStarred" | "isProviderPinned">,
   metadata: Pick<SessionMetadata, "isStarred"> | undefined,
 ): boolean {
+  // A pin in the provider's own app (e.g. Cursor App) is read-only to Yep and
+  // signals the same intent to keep the session around.
+  if (session.isProviderPinned) return true;
   // `isStarred` is the legacy persisted key now interpreted as the session's
   // pin. Keeping the same bit preserves existing favorites and their retention
   // protection without a second source of truth.
@@ -1006,6 +1009,7 @@ export function createApp(options: AppOptions): AppResult {
         getSessionSummary,
         getRuntimeProcess: (sessionId) =>
           runtimeController.getProcessForSession(sessionId),
+        listRuntimeProcesses: () => runtimeController.listProcesses(),
       })
     : undefined;
 
@@ -1225,7 +1229,8 @@ export function createApp(options: AppOptions): AppResult {
             } catch (error) {
               if (
                 error instanceof ArchiveError &&
-                error.code === "already_archived"
+                (error.code === "already_archived" ||
+                  error.code === "unsupported_provider")
               ) {
                 skippedCount++;
                 continue;

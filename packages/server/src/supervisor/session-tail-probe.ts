@@ -1,6 +1,9 @@
 import { open } from "node:fs/promises";
 import { parseCodexSessionEntry } from "@yep-anywhere/shared";
-import { readAgyTranscriptTail } from "../sessions/agy-store.js";
+import {
+  findAgySessionRecord,
+  readAgyTranscriptTail,
+} from "../sessions/agy-store.js";
 import { nextCodexLastTurnStatus } from "../sessions/codex-reader.js";
 import { readDshLogActivity } from "../sessions/dsh-store.js";
 import { readPiSessionTailActivity } from "../sessions/pi-files.js";
@@ -74,6 +77,9 @@ async function readCodexRolloutTailActivity(
  * finished-looking answer while the model is still working, so its store
  * cannot settle a turn.
  */
+const AGY_BRAIN_FILE_RE =
+  /^(.*)[\\/]brain[\\/]([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\\/]|$)/iu;
+
 const TAIL_PROBES: Partial<
   Record<FileChangeEvent["provider"], SessionTailProbe>
 > = {
@@ -90,7 +96,27 @@ const TAIL_PROBES: Partial<
   agy: async (filePath) => {
     const tail = await readAgyTranscriptTail(filePath);
     if (!tail) return { turn: "unknown" };
-    return { turn: tail.yielded ? "settled" : "in-flight" };
+    if (tail.yielded) return { turn: "settled" };
+    const brainMatch = AGY_BRAIN_FILE_RE.exec(filePath);
+    if (brainMatch?.[1] && brainMatch[2]) {
+      const record = await findAgySessionRecord(brainMatch[2], {
+        dataDir: brainMatch[1],
+      });
+      if (
+        record?.status === "CASCADE_RUN_STATUS_CANCELED" ||
+        record?.status === "CASCADE_RUN_STATUS_CANCELLED"
+      ) {
+        return { turn: "settled" };
+      }
+      if (
+        record?.status === "CASCADE_RUN_STATUS_IDLE" &&
+        record.stepCount > tail.stepIndex &&
+        Date.now() - record.updatedAtMs > 2_000
+      ) {
+        return { turn: "settled" };
+      }
+    }
+    return { turn: "in-flight" };
   },
   codex: readCodexRolloutTailActivity,
 };

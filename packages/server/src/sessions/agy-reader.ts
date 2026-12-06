@@ -24,8 +24,9 @@ import {
 } from "@yep-anywhere/shared";
 import { getLogger } from "../logging/logger.js";
 import { canonicalizeProjectPath, encodeProjectId } from "../projects/paths.js";
+import { splitPersistedAgyModel } from "../sdk/providers/agy-models.js";
 import { withSqliteDatabase } from "../sqlite/query.js";
-import type { SessionSummary } from "../supervisor/types.js";
+import type { Message, SessionSummary } from "../supervisor/types.js";
 import { UPLOADS_DIR } from "../uploads/index.js";
 import {
   AGY_DATA_DIR,
@@ -33,6 +34,7 @@ import {
   type AgyTranscriptOptions,
   agyTranscriptPath,
   annotateAgyReplyPhases,
+  getAgyTranscriptMeta,
   getAgyTranscriptStats,
   listAgySessionRecords,
   parseAgyStepEntryId,
@@ -176,11 +178,16 @@ export class AgySessionReader implements ISessionReader {
       options?.branchId,
       session,
     );
+    const messages = applySettledAgyFinalTimestamp(
+      annotateAgyReplyPhases(conversion.messages),
+      summary.updatedAt,
+      summary.lastTurnStatus,
+    );
     return {
       summary,
       data: { provider: "agy", session },
       precomputedPiMessages: {
-        messages: annotateAgyReplyPhases(conversion.messages),
+        messages,
         deferMedia,
         deferThinking,
       },
@@ -272,7 +279,7 @@ export class AgySessionReader implements ISessionReader {
   }
 
   getIndexScopeKey(): string {
-    return `agy::${this.dataDir}::${this.projectPath ?? "*"}::v1`;
+    return `agy::${this.dataDir}::${this.projectPath ?? "*"}::v2`;
   }
 
   /**
@@ -408,6 +415,15 @@ export class AgySessionReader implements ISessionReader {
         lastTimestamp ? Date.parse(lastTimestamp) || 0 : 0,
       ),
     ).toISOString();
+    const { model, reasoningEffort } = splitPersistedAgyModel(
+      derived.model,
+      derived.reasoningEffort,
+    );
+    const lastTurnStatus = resolveAgyLastTurnStatus(
+      record.status,
+      session,
+      derived.lastTurnStatus,
+    );
     return {
       id: record.sessionId,
       projectId,
@@ -420,13 +436,14 @@ export class AgySessionReader implements ISessionReader {
       userQuestions: derived.userQuestions,
       ownership: { owner: "none" },
       provider: "agy",
-      model: derived.model,
-      reasoningEffort: derived.reasoningEffort,
+      source: "cli",
+      model,
+      reasoningEffort,
       contextUsage: derived.contextUsage,
       cumulativeUsage: derived.cumulativeUsage,
       compactCount: derived.compactEvents?.length ?? 0,
       compactEvents: derived.compactEvents,
-      lastTurnStatus: derived.lastTurnStatus,
+      lastTurnStatus,
       lastErrorMessage: derived.lastErrorMessage,
     };
   }
@@ -1054,4 +1071,60 @@ function isCopiedAgyMessage(
 
 function prefixText(message: CopiedPrefixMessage): string {
   return message.parts.map((part) => String(part.text ?? "")).join("");
+}
+
+const MAX_SETTLED_STEP_GENERATION_MS = 30 * 60_000;
+
+function resolveAgyLastTurnStatus(
+  recordStatus: string | null,
+  session: PiSessionContent,
+  derivedStatus: SessionSummary["lastTurnStatus"],
+): SessionSummary["lastTurnStatus"] {
+  if (derivedStatus !== "incomplete") return derivedStatus;
+  const meta = getAgyTranscriptMeta(session);
+  if (meta?.yieldedBySwarmWait) return "completed";
+  if (
+    meta?.cancelledTail ||
+    recordStatus === "CASCADE_RUN_STATUS_CANCELED" ||
+    recordStatus === "CASCADE_RUN_STATUS_CANCELLED"
+  ) {
+    return "interrupted";
+  }
+  return derivedStatus;
+}
+
+/**
+ * `transcript_full.jsonl` records `PLANNER_RESPONSE.created_at` when the LLM
+ * call started rather than when streaming finished. On a settled turn whose
+ * final message is a tool-less assistant reply, advance that reply's display
+ * timestamp to the catalog's `last_modified_time` (`updatedAt`) while leaving
+ * `PiSessionContent.activeEntries` untouched for edit-fork prefix matching.
+ */
+function applySettledAgyFinalTimestamp(
+  messages: Message[],
+  updatedAt: string,
+  lastTurnStatus: SessionSummary["lastTurnStatus"],
+): Message[] {
+  if (lastTurnStatus !== "completed") return messages;
+  const last = messages.at(-1);
+  if (!last || last.type !== "assistant") return messages;
+  const content = last.message?.content;
+  if (
+    Array.isArray(content) &&
+    content.some((block) => block?.type === "tool_use")
+  ) {
+    return messages;
+  }
+  const startMs = last.timestamp ? Date.parse(last.timestamp) : Number.NaN;
+  const endMs = Date.parse(updatedAt);
+  if (
+    !Number.isFinite(startMs) ||
+    !Number.isFinite(endMs) ||
+    endMs <= startMs ||
+    endMs - startMs > MAX_SETTLED_STEP_GENERATION_MS
+  ) {
+    return messages;
+  }
+  last.timestamp = updatedAt;
+  return messages;
 }

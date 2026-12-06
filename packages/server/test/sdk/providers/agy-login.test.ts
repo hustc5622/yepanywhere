@@ -130,4 +130,32 @@ describe("AgyLoginService", () => {
     });
     await expect(login.startLogin()).rejects.toThrow(/not installed/);
   });
+
+  it("includes email and plan from provider identity when signed in", async () => {
+    const login = new AgyLoginService(
+      {
+        isInstalled: async () => true,
+        getAuthStatus: async () => ({
+          installed: true,
+          authenticated: true,
+          enabled: true,
+        }),
+        refreshAuthStatus: async () => true,
+        getAccountIdentity: () => ({
+          email: "dev@example.com",
+          name: "Dev",
+          plan: "Google AI Ultra",
+        }),
+      },
+      async () => "/h/agy",
+    );
+    expect(await login.getAccount()).toEqual({
+      installed: true,
+      authenticated: true,
+      agyPath: "/h/agy",
+      login: null,
+      email: "dev@example.com",
+      plan: "Google AI Ultra",
+    });
+  });
 });

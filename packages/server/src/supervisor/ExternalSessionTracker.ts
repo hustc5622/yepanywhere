@@ -16,8 +16,12 @@ import {
   agySessionIdFromWatchPath,
   findAgySessionRecord,
 } from "../sessions/agy-store.js";
+import { readCursorHostHiddenSessionIds } from "../sessions/cursor-host-store.js";
 import { cursorSessionIdFromWatchPath } from "../sessions/cursor-reader.js";
-import { parseCursorMetaJson } from "../sessions/cursor-store.js";
+import {
+  readCursorSessionMeta,
+  resolveCursorSessionDbPath,
+} from "../sessions/cursor-store.js";
 import {
   readDshLogActivity,
   readDshSessionRecord,
@@ -49,6 +53,7 @@ import {
 } from "./session-tail-probe.js";
 import type {
   ContextUsage,
+  ProcessTurnOutcome,
   Project,
   SessionOwnership,
   SessionSummary,
@@ -121,9 +126,15 @@ export interface ExternalSessionTrackerOptions {
     projectId: UrlProjectId,
   ) => Promise<SessionSummary | null>;
   /** Resolve ownership held by a standalone agent runtime. */
-  getRuntimeProcess?: (
-    sessionId: string,
-  ) => Promise<{ projectId: UrlProjectId } | null>;
+  getRuntimeProcess?: (sessionId: string) => Promise<{
+    projectId: UrlProjectId;
+    state?: AgentActivity;
+    hasPendingBackgroundWork?: boolean;
+    lastTurnOutcome?: ProcessTurnOutcome;
+    pid?: number;
+  } | null>;
+  /** List active standalone runtime processes so their PIDs are excluded from external probing. */
+  listRuntimeProcesses?: () => Promise<Array<{ pid?: number }>>;
 }
 
 /**
@@ -153,7 +164,16 @@ export class ExternalSessionTracker {
     projectId: UrlProjectId,
   ) => Promise<SessionSummary | null>;
   private getRuntimeProcess?: ExternalSessionTrackerOptions["getRuntimeProcess"];
+  private listRuntimeProcesses?: ExternalSessionTrackerOptions["listRuntimeProcesses"];
   private runtimeOwnedSessions = new Set<string>();
+  private runtimeOwnedDetails = new Map<
+    string,
+    {
+      state?: AgentActivity;
+      hasPendingBackgroundWork?: boolean;
+      lastTurnOutcome?: ProcessTurnOutcome;
+    }
+  >();
   /** Batches session parsing to prevent OOM from concurrent file reads */
   private sessionParser: BatchProcessor<SessionSummary | null>;
   /** Tracks sessions that have already emitted session-created */
@@ -191,6 +211,7 @@ export class ExternalSessionTracker {
       options.externalProcessProbe ?? hasActiveExternalProviderProcess;
     this.getSessionSummary = options.getSessionSummary;
     this.getRuntimeProcess = options.getRuntimeProcess;
+    this.listRuntimeProcesses = options.listRuntimeProcesses;
 
     // Initialize batch processor for session parsing
     // Limits concurrent JSONL parsing to prevent OOM during bulk file operations
@@ -216,6 +237,7 @@ export class ExternalSessionTracker {
         // A transcript read while its owner is still writing it stops
         // mid-turn; that is not an outcome to publish. An owned process
         // that is idle has finished, so its history speaks for itself.
+        const runtimeDetail = this.runtimeOwnedDetails.get(sessionId);
         summary.lastTurnStatus = presentLastTurnStatus(summary.lastTurnStatus, {
           owner: isOwned ? "self" : isExternal ? "external" : "none",
           ...(ownedProcess && typeof ownedProcess.getInfo === "function"
@@ -224,7 +246,14 @@ export class ExternalSessionTracker {
                 hasPendingBackgroundWork: ownedProcess.hasPendingBackgroundWork,
                 lastTurnOutcome: ownedProcess.lastTurnOutcome,
               }
-            : {}),
+            : runtimeDetail?.state
+              ? {
+                  activity: runtimeDetail.state,
+                  hasPendingBackgroundWork:
+                    runtimeDetail.hasPendingBackgroundWork,
+                  lastTurnOutcome: runtimeDetail.lastTurnOutcome,
+                }
+              : {}),
         });
 
         // For owned sessions, we only emit session-updated (supervisor handles session-created).
@@ -531,6 +560,7 @@ export class ExternalSessionTracker {
     this.externalSessions.clear();
     this.recentlyAborted.clear();
     this.runtimeOwnedSessions.clear();
+    this.runtimeOwnedDetails.clear();
     this.missingProjectWarningTimestamps.clear();
   }
 
@@ -582,8 +612,7 @@ export class ExternalSessionTracker {
     const runtimeProcess = process
       ? null
       : await this.getRuntimeProcess?.(sessionId);
-    if (runtimeProcess) this.runtimeOwnedSessions.add(sessionId);
-    else this.runtimeOwnedSessions.delete(sessionId);
+    this.recordRuntimeOwnership(sessionId, runtimeProcess);
     if (process || runtimeProcess) {
       // We own it - remove from external tracking if present
       this.removeExternal(sessionId);
@@ -677,8 +706,7 @@ export class ExternalSessionTracker {
     const runtimeProcess = process
       ? null
       : await this.getRuntimeProcess?.(sessionId);
-    if (runtimeProcess) this.runtimeOwnedSessions.add(sessionId);
-    else this.runtimeOwnedSessions.delete(sessionId);
+    this.recordRuntimeOwnership(sessionId, runtimeProcess);
 
     if (process || runtimeProcess) {
       this.removeExternal(sessionId);
@@ -717,8 +745,7 @@ export class ExternalSessionTracker {
     const runtimeProcess = process
       ? null
       : await this.getRuntimeProcess?.(sessionId);
-    if (runtimeProcess) this.runtimeOwnedSessions.add(sessionId);
-    else this.runtimeOwnedSessions.delete(sessionId);
+    this.recordRuntimeOwnership(sessionId, runtimeProcess);
 
     if (process || runtimeProcess) {
       this.removeExternal(sessionId);
@@ -779,8 +806,7 @@ export class ExternalSessionTracker {
     const runtimeProcess = process
       ? null
       : await this.getRuntimeProcess?.(sessionId);
-    if (runtimeProcess) this.runtimeOwnedSessions.add(sessionId);
-    else this.runtimeOwnedSessions.delete(sessionId);
+    this.recordRuntimeOwnership(sessionId, runtimeProcess);
 
     if (process || runtimeProcess) {
       this.removeExternal(sessionId);
@@ -798,20 +824,22 @@ export class ExternalSessionTracker {
     if (this.isInAbortGracePeriod(sessionId)) return;
 
     const dir = path.dirname(event.path);
-    let cwd: string | null = null;
-    try {
-      cwd =
-        parseCursorMetaJson(await readFile(path.join(dir, "meta.json"), "utf8"))
-          ?.cwd ?? null;
-    } catch {
-      return;
+    const resolvedDb = await resolveCursorSessionDbPath(dir);
+    if (!resolvedDb) return;
+
+    if (resolvedDb.kind === "session.sqlite") {
+      const daemonDir = path.dirname(path.dirname(dir));
+      const hiddenIds = await readCursorHostHiddenSessionIds(daemonDir);
+      if (hiddenIds.has(sessionId)) return;
     }
-    if (!cwd) return;
+
+    const meta = await readCursorSessionMeta(dir);
+    if (!meta || meta.isArchived || !meta.cwd) return;
 
     await this.handleUnownedSessionActivity(sessionId, {
       provider: "cursor",
-      projectId: encodeProjectId(cwd),
-      sessionFilePath: path.join(dir, "store.db"),
+      projectId: encodeProjectId(meta.cwd),
+      sessionFilePath: resolvedDb.dbPath,
     });
   }
 
@@ -833,8 +861,7 @@ export class ExternalSessionTracker {
     const runtimeProcess = process
       ? null
       : await this.getRuntimeProcess?.(sessionId);
-    if (runtimeProcess) this.runtimeOwnedSessions.add(sessionId);
-    else this.runtimeOwnedSessions.delete(sessionId);
+    this.recordRuntimeOwnership(sessionId, runtimeProcess);
 
     if (process || runtimeProcess) {
       this.removeExternal(sessionId);
@@ -870,6 +897,7 @@ export class ExternalSessionTracker {
     if (meta.isSubagent) {
       this.removeExternal(sessionId);
       this.runtimeOwnedSessions.delete(sessionId);
+      this.runtimeOwnedDetails.delete(sessionId);
       this.createdSessions.delete(sessionId);
       this.sessionStateCache.delete(sessionId);
       return;
@@ -879,8 +907,7 @@ export class ExternalSessionTracker {
     const runtimeProcess = process
       ? null
       : await this.getRuntimeProcess?.(sessionId);
-    if (runtimeProcess) this.runtimeOwnedSessions.add(sessionId);
-    else this.runtimeOwnedSessions.delete(sessionId);
+    this.recordRuntimeOwnership(sessionId, runtimeProcess);
     if (process || runtimeProcess) {
       this.removeExternal(sessionId);
       // Still parse to detect title/messageCount changes for owned sessions
@@ -1057,11 +1084,55 @@ export class ExternalSessionTracker {
    * tail behind forever. File changes refresh `lastActivity`; once they stop for
    * the stale window, the tail can no longer keep ownership alive by itself.
    */
+  private recordRuntimeOwnership(
+    sessionId: string,
+    runtimeProcess:
+      | {
+          projectId: UrlProjectId;
+          state?: AgentActivity;
+          hasPendingBackgroundWork?: boolean;
+          lastTurnOutcome?: ProcessTurnOutcome;
+        }
+      | null
+      | undefined,
+  ): void {
+    if (runtimeProcess) {
+      this.runtimeOwnedSessions.add(sessionId);
+      this.runtimeOwnedDetails.set(sessionId, {
+        state: runtimeProcess.state,
+        hasPendingBackgroundWork: runtimeProcess.hasPendingBackgroundWork,
+        lastTurnOutcome: runtimeProcess.lastTurnOutcome,
+      });
+    } else {
+      this.runtimeOwnedSessions.delete(sessionId);
+      this.runtimeOwnedDetails.delete(sessionId);
+    }
+  }
+
   private async hasRecentLiveTurnEvidence(
     info: ExternalSessionInfo,
     activity?: SessionTailActivity,
   ): Promise<boolean> {
     if (Date.now() - info.lastActivity.getTime() >= this.piInFlightStaleMs) {
+      if (info.provider === "agy" && info.sessionFilePath) {
+        const brainMatch =
+          /^(.*)[\\/]brain[\\/]([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\\/]|$)/iu.exec(
+            info.sessionFilePath,
+          );
+        if (brainMatch?.[1] && brainMatch[2]) {
+          const record = await findAgySessionRecord(brainMatch[2], {
+            dataDir: brainMatch[1],
+          });
+          if (
+            record?.status === "CASCADE_RUN_STATUS_RUNNING" &&
+            Date.now() - record.updatedAtMs < 30 * 60_000
+          ) {
+            return (
+              (activity ?? (await this.getTailActivity(info))) === "in-flight"
+            );
+          }
+        }
+      }
       return false;
     }
     return (activity ?? (await this.getTailActivity(info))) === "in-flight";
@@ -1231,10 +1302,17 @@ export class ExternalSessionTracker {
     const project = await this.resolveProjectForSession(info);
     if (!project?.path) return null;
 
-    const excludePids = this.supervisor
+    const localPids = this.supervisor
       .getAllProcesses()
       .map((process) => process.pid)
       .filter((pid): pid is number => typeof pid === "number");
+    const runtimeProcesses = await this.listRuntimeProcesses?.().catch(
+      () => undefined,
+    );
+    const runtimePids = (runtimeProcesses ?? [])
+      .map((process) => process.pid)
+      .filter((pid): pid is number => typeof pid === "number");
+    const excludePids = [...new Set([...localPids, ...runtimePids])];
 
     return this.externalProcessProbe({
       provider: info.provider,

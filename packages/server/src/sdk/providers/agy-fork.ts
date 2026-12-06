@@ -241,13 +241,69 @@ export async function callAgyLanguageServer(
 }
 
 /**
+ * Fork `sourceSessionId` after `forkAtStepIndex` using an already-booted
+ * embedded Language Server (for example a warm `agy acp` process for the same
+ * workspace) without spawning a second `agy acp` subprocess.
+ */
+export async function forkAgyConversationOnServer(
+  server: AgyLanguageServer,
+  options: {
+    sourceSessionId: string;
+    forkAtStepIndex: number;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  },
+): Promise<string> {
+  const log = getLogger();
+  const timeoutMs = Math.max(1, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  let body: unknown;
+  try {
+    body = await callAgyLanguageServer(
+      server,
+      "ForkConversation",
+      {
+        sourceCascadeId: options.sourceSessionId,
+        forkAtStepIndex: options.forkAtStepIndex,
+        targetForkWorkspace: "FORK_TARGET_CURRENT_WORKSPACE",
+      },
+      AbortSignal.any([
+        AbortSignal.timeout(timeoutMs),
+        ...(options.signal ? [options.signal] : []),
+      ]),
+    );
+  } catch (error) {
+    if (!(error instanceof Error) || !("status" in error)) throw error;
+    throw new Error(
+      `Antigravity could not fork the conversation: ${error.message}`,
+    );
+  }
+  const newSessionId =
+    isRecord(body) && typeof body.newCascadeId === "string"
+      ? body.newCascadeId.trim()
+      : "";
+  if (!newSessionId) {
+    throw new Error("Antigravity fork returned no conversation id");
+  }
+  log.info(
+    {
+      event: "agy_conversation_forked",
+      sourceSessionId: options.sourceSessionId,
+      forkAtStepIndex: options.forkAtStepIndex,
+      newSessionId,
+      warnings: isRecord(body) ? body.warnings : undefined,
+    },
+    "Forked Antigravity conversation",
+  );
+  return newSessionId;
+}
+
+/**
  * Fork `sourceSessionId` after `forkAtStepIndex` and return the new
  * conversation id. The source conversation is never modified.
  */
 export async function forkAgyConversation(
   options: ForkAgyConversationOptions,
 ): Promise<string> {
-  const log = getLogger();
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const deadline = Date.now() + timeoutMs;
   const token = randomBytes(24).toString("hex");
@@ -295,45 +351,15 @@ export async function forkAgyConversation(
     );
     await listed;
 
-    let body: unknown;
-    try {
-      body = await callAgyLanguageServer(
-        { port, token },
-        "ForkConversation",
-        {
-          sourceCascadeId: options.sourceSessionId,
-          forkAtStepIndex: options.forkAtStepIndex,
-          targetForkWorkspace: "FORK_TARGET_CURRENT_WORKSPACE",
-        },
-        AbortSignal.any([
-          AbortSignal.timeout(Math.max(1, deadline - Date.now())),
-          ...(options.signal ? [options.signal] : []),
-        ]),
-      );
-    } catch (error) {
-      if (!(error instanceof Error) || !("status" in error)) throw error;
-      throw new Error(
-        `Antigravity could not fork the conversation: ${error.message}`,
-      );
-    }
-    const newSessionId =
-      isRecord(body) && typeof body.newCascadeId === "string"
-        ? body.newCascadeId.trim()
-        : "";
-    if (!newSessionId) {
-      throw new Error("Antigravity fork returned no conversation id");
-    }
-    log.info(
+    return await forkAgyConversationOnServer(
+      { port, token },
       {
-        event: "agy_conversation_forked",
         sourceSessionId: options.sourceSessionId,
         forkAtStepIndex: options.forkAtStepIndex,
-        newSessionId,
-        warnings: isRecord(body) ? body.warnings : undefined,
+        signal: options.signal,
+        timeoutMs: Math.max(1, deadline - Date.now()),
       },
-      "Forked Antigravity conversation",
     );
-    return newSessionId;
   } finally {
     clearTimeout(timer);
     options.signal?.removeEventListener("abort", onAbort);

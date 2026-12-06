@@ -46,6 +46,7 @@ export const SessionTranscript = memo(function SessionTranscript({
   messages,
   renderItems,
   isProcessing,
+  latestTurnUsesUpdateTime,
   lastActivityAt,
   isCompacting,
   scrollTrigger,
@@ -89,6 +90,7 @@ export const SessionTranscript = memo(function SessionTranscript({
   messages: TranscriptListProps["messages"];
   renderItems: TranscriptListProps["preprocessedItems"];
   isProcessing: boolean;
+  latestTurnUsesUpdateTime?: boolean;
   lastActivityAt: string | null;
   isCompacting: boolean;
   scrollTrigger: number;
@@ -148,6 +150,7 @@ export const SessionTranscript = memo(function SessionTranscript({
                 preprocessedItems={renderItems}
                 provider={provider}
                 isProcessing={isProcessing}
+                latestTurnUsesUpdateTime={latestTurnUsesUpdateTime}
                 lastActivityAt={lastActivityAt}
                 isCompacting={isCompacting}
                 scrollTrigger={scrollTrigger}

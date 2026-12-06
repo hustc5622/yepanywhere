@@ -19,13 +19,30 @@ interface ModelOption {
   defaultReasoningEffort?: string;
 }
 
+const AGY_TIER_SUFFIX_RE = /^(.+)-(low|medium|high|xhigh|max)$/i;
+
 function modelIdsMatch(currentModel: string | undefined, modelId: string) {
   if (!currentModel) return false;
-  return (
+  if (
     currentModel === modelId ||
     currentModel.endsWith(`/${modelId}`) ||
     modelId.endsWith(`/${currentModel}`)
-  );
+  ) {
+    return true;
+  }
+  const split = AGY_TIER_SUFFIX_RE.exec(currentModel);
+  return Boolean(split?.[1] && split[1] === modelId);
+}
+
+function resolveEffectiveEffort(
+  currentModel: string | undefined,
+  currentReasoningEffort: string | undefined,
+  modelId: string,
+): string | undefined {
+  if (currentReasoningEffort) return currentReasoningEffort;
+  if (!currentModel || currentModel === modelId) return undefined;
+  const split = AGY_TIER_SUFFIX_RE.exec(currentModel);
+  return split?.[1] === modelId ? split[2]?.toLowerCase() : undefined;
 }
 
 export function ModelSwitchModal({
@@ -128,9 +145,13 @@ export function ModelSwitchModal({
                   {efforts.length > 0 && (
                     <div className="model-switch-efforts">
                       {efforts.map(({ reasoningEffort }) => {
+                        const effectiveEffort = resolveEffectiveEffort(
+                          currentModel,
+                          currentReasoningEffort,
+                          model.id,
+                        );
                         const isCurrentEffort =
-                          isCurrent &&
-                          reasoningEffort === currentReasoningEffort;
+                          isCurrent && reasoningEffort === effectiveEffort;
                         return (
                           <button
                             key={reasoningEffort}

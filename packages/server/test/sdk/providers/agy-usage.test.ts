@@ -1,8 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   AgyUsageService,
+  humanizeAgyErrorMessage,
+  normalizeAgyResetTime,
   parseAgyCommandOutput,
   parseAgyCredits,
+  parseAgyLanguageServerCredits,
+  parseAgyLanguageServerQuotaSummary,
   parseAgyUsageGroups,
 } from "../../../src/sdk/providers/agy-usage.js";
 
@@ -114,7 +118,9 @@ describe("agy usage parsing", () => {
             name: "Gemini 4 Argon Weekly Limit",
             window: "weekly",
             remainingFraction: 1,
-            resetTime: "2026-11-28T12:30:56Z",
+            // Unused (100% remaining) windows have not started yet; drop the
+            // drifting `now + window` placeholder timestamp.
+            resetTime: null,
           },
         ],
       },
@@ -127,6 +133,136 @@ describe("agy usage parsing", () => {
       remaining: 0,
       upgradeUrl: "https://antigravity.google/g1-upgrade",
     });
+  });
+
+  it("drops epoch-zero and unused-window placeholder reset times", () => {
+    expect(normalizeAgyResetTime("1970-01-01T00:00:00Z", 0.5)).toBeNull();
+    expect(normalizeAgyResetTime("1969-12-31T23:59:59Z", 0.5)).toBeNull();
+    expect(normalizeAgyResetTime("not-a-date", 0.5)).toBeNull();
+    expect(normalizeAgyResetTime("2026-12-06T15:21:00Z", 1)).toBeNull();
+    expect(normalizeAgyResetTime("2026-12-06T07:39:20Z", 0.997)).toBe(
+      "2026-12-06T07:39:20Z",
+    );
+    expect(normalizeAgyResetTime("2026-12-06T07:39:20Z", 0)).toBe(
+      "2026-12-06T07:39:20Z",
+    );
+  });
+
+  it("parses Language Server RetrieveUserQuotaSummary and GetUserStatus", () => {
+    const groups = parseAgyLanguageServerQuotaSummary({
+      response: {
+        groups: [
+          {
+            displayName: "Gemini Models",
+            description:
+              "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+            buckets: [
+              {
+                bucketId: "gemini-5h",
+                displayName: "Five Hour Limit Remaining",
+                window: "5h",
+                remainingFraction: 0.9924,
+                resetTime: "2026-12-06T07:39:20Z",
+              },
+              {
+                // Proto3 JSON omits remainingFraction when 0 (exhausted).
+                bucketId: "gemini-weekly",
+                displayName: "Weekly Limit Remaining",
+                window: "weekly",
+                resetTime: "2026-12-13T02:39:20Z",
+              },
+            ],
+          },
+          {
+            displayName: "Claude and GPT models",
+            description:
+              "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+            buckets: [
+              {
+                bucketId: "3p-5h",
+                displayName: "Five Hour Limit Remaining",
+                window: "5h",
+                remainingFraction: 1,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(groups).toEqual([
+      {
+        name: "Gemini Models",
+        models: ["Gemini 4 Neon", "Gemini 4 Carbon"],
+        buckets: [
+          {
+            id: "gemini-5h",
+            name: "Five Hour Limit Remaining",
+            window: "5h",
+            remainingFraction: 0.9924,
+            resetTime: "2026-12-06T07:39:20Z",
+          },
+          {
+            id: "gemini-weekly",
+            name: "Weekly Limit Remaining",
+            window: "weekly",
+            remainingFraction: 0,
+            resetTime: "2026-12-13T02:39:20Z",
+          },
+        ],
+      },
+      {
+        name: "Claude and GPT models",
+        models: ["Claude Opus 5.5", "Claude Sonnet 5.5"],
+        buckets: [
+          {
+            id: "3p-5h",
+            name: "Five Hour Limit Remaining",
+            window: "5h",
+            remainingFraction: 1,
+            resetTime: null,
+          },
+        ],
+      },
+    ]);
+
+    expect(
+      parseAgyLanguageServerCredits({
+        userStatus: {
+          userTier: {
+            upgradeSubscriptionUri: "https://antigravity.google/g1-upgrade",
+            availableCredits: [
+              {
+                creditType: "GOOGLE_ONE_AI",
+                minimumCreditAmountForUsage: "50",
+              },
+            ],
+          },
+        },
+      }),
+    ).toEqual({
+      remaining: 0,
+      upgradeUrl: "https://antigravity.google/g1-upgrade",
+    });
+
+    expect(
+      parseAgyLanguageServerCredits({
+        userStatus: {
+          userTier: {
+            upgradeSubscriptionUri: "https://antigravity.google/g1-upgrade",
+            availableCredits: [
+              { creditType: "GOOGLE_ONE_AI", creditAmount: "1250" },
+            ],
+          },
+        },
+      }),
+    ).toEqual({
+      remaining: 1250,
+      upgradeUrl: "https://antigravity.google/g1-upgrade",
+    });
+
+    expect(
+      parseAgyLanguageServerCredits({ userStatus: { userTier: {} } }),
+    ).toBeNull();
   });
 
   it("refuses an answer that ran a real turn or another command", () => {
@@ -310,5 +446,132 @@ describe("AgyUsageService", () => {
       fetchedAt: null,
     });
     expect(run).not.toHaveBeenCalled();
+  });
+
+  it("prefers the Language Server reader and falls back to print commands on fallback outcome", async () => {
+    const run = runner();
+    const closeLs = vi.fn();
+    let useFallback = false;
+    const lsReader = vi.fn(
+      async (_agyPath: string, opts: { fresh: boolean; now: () => number }) => {
+        if (useFallback) {
+          return { kind: "fallback" as const, reason: "rpc unavailable" };
+        }
+        return {
+          kind: "result" as const,
+          response: {
+            state: "ok" as const,
+            groups: [
+              {
+                name: "Gemini Models",
+                models: ["Gemini 4 Neon"],
+                buckets: [
+                  {
+                    id: "gemini-5h",
+                    name: "Five Hour Limit Remaining",
+                    window: "5h",
+                    remainingFraction: 0.75,
+                    resetTime: "2026-12-06T07:39:20Z",
+                  },
+                ],
+              },
+            ],
+            credits: {
+              remaining: 0,
+              upgradeUrl: "https://antigravity.google/g1-upgrade",
+            },
+            message: null,
+            fetchedAt: new Date(opts.now()).toISOString(),
+          },
+        };
+      },
+    );
+
+    const service = new AgyUsageService(
+      async () => "/h/agy",
+      run,
+      () => 1_700_000_000_000,
+      { readViaLanguageServer: lsReader, closeLanguageServer: closeLs },
+    );
+
+    const fast = await service.getUsage();
+    expect(fast.state).toBe("ok");
+    expect(fast.groups[0]?.buckets[0]?.remainingFraction).toBe(0.75);
+    expect(lsReader).toHaveBeenCalledWith(
+      "/h/agy",
+      expect.objectContaining({ fresh: false }),
+    );
+    expect(run).not.toHaveBeenCalled();
+
+    await service.invalidate();
+    expect(closeLs).toHaveBeenCalledTimes(1);
+
+    useFallback = true;
+    const fallback = await service.getUsage({ fresh: true });
+    expect(fallback.state).toBe("ok");
+    expect(lsReader).toHaveBeenCalledWith(
+      "/h/agy",
+      expect.objectContaining({ fresh: true }),
+    );
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it("isolates in-flight reads across invalidate() so stale account quota is never cached", async () => {
+    let releaseFirst!: () => void;
+    const firstBlocked = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let call = 0;
+    const lsReader = vi.fn(
+      async (_agyPath: string, opts: { now: () => number }) => {
+        const idx = ++call;
+        if (idx === 1) {
+          await firstBlocked;
+        }
+        return {
+          kind: "result" as const,
+          response: {
+            state: "ok" as const,
+            groups: [
+              {
+                name: idx === 1 ? "Old Account" : "New Account",
+                models: [],
+                buckets: [],
+              },
+            ],
+            credits: null,
+            message: null,
+            fetchedAt: new Date(opts.now()).toISOString(),
+          },
+        };
+      },
+    );
+    const service = new AgyUsageService(
+      async () => "/h/agy",
+      runner(),
+      () => 1_700_000_000_000,
+      { readViaLanguageServer: lsReader },
+    );
+
+    const oldPromise = service.getUsage();
+    await service.invalidate();
+    const freshPromise = service.getUsage();
+    releaseFirst();
+
+    const [oldResult, freshResult] = await Promise.all([
+      oldPromise,
+      freshPromise,
+    ]);
+    expect(oldResult.groups[0]?.name).toBe("Old Account");
+    expect(freshResult.groups[0]?.name).toBe("New Account");
+    const cached = await service.getUsage();
+    expect(cached.groups[0]?.name).toBe("New Account");
+    expect(lsReader).toHaveBeenCalledTimes(2);
+  });
+
+  it("humanizes AbortSignal.timeout error messages", () => {
+    expect(
+      humanizeAgyErrorMessage("The operation was aborted due to timeout"),
+    ).toBe("Command timed out while waiting for Google response.");
   });
 });

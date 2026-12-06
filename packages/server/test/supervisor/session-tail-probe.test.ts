@@ -56,6 +56,64 @@ describe("probeSessionTailActivity", () => {
     expect((await probeSessionTailActivity("agy", answered)).turn).toBe(
       "settled",
     );
+
+    // An unyielded transcript whose catalog row is CASCADE_RUN_STATUS_CANCELED settles immediately.
+    const sqlite = process.getBuiltinModule?.("node:sqlite") as
+      | {
+          DatabaseSync: new (
+            path: string,
+          ) => {
+            exec(sql: string): void;
+            prepare(sql: string): { run(...params: unknown[]): unknown };
+            close(): void;
+          };
+        }
+      | undefined;
+    if (sqlite) {
+      const canceledId = randomUUID();
+      const db = new sqlite.DatabaseSync(
+        join(dir, "conversation_summaries.db"),
+      );
+      db.exec(`CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        step_count INTEGER,
+        last_modified_time TEXT,
+        last_user_input_time TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        parent_conversation_id TEXT
+      )`);
+      db.prepare(
+        "INSERT INTO conversation_summaries VALUES (?, 'Canceled', '', 2, '2026-12-06 07:00:00+00:00', '2026-12-06 07:00:00+00:00', ?, 'CASCADE_RUN_STATUS_CANCELED', '')",
+      ).run(canceledId, JSON.stringify(["file:///tmp"]));
+      db.close();
+
+      const logDir = join(
+        dir,
+        "brain",
+        canceledId,
+        ".system_generated",
+        "logs",
+      );
+      await mkdir(logDir, { recursive: true });
+      const canceledPath = join(logDir, "transcript_full.jsonl");
+      await writeFile(
+        canceledPath,
+        jsonl([
+          { step_index: 0, type: "USER_INPUT", source: "USER_EXPLICIT" },
+          {
+            step_index: 1,
+            type: "PLANNER_RESPONSE",
+            tool_calls: [{ name: "run_command", args: {} }],
+          },
+        ]),
+      );
+      expect((await probeSessionTailActivity("agy", canceledPath)).turn).toBe(
+        "settled",
+      );
+    }
   });
 
   it("reads a Codex rollout by its turn markers", async () => {
