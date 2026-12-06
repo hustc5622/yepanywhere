@@ -24,6 +24,7 @@ import { CompactCountBadge } from "./CompactCountBadge";
 import { ContextUsageIndicator } from "./ContextUsageIndicator";
 import { PinIcon } from "./PinIcon";
 import { ProviderBadge } from "./ProviderBadge";
+import { ProviderPinBadge } from "./ProviderPinBadge";
 import { SessionMenu } from "./SessionMenu";
 import { SessionTitleGenerationStatus } from "./SessionTitleGenerationStatus";
 import { SessionStatusBadge, useSessionStatusBadgeView } from "./StatusBadge";
@@ -83,6 +84,8 @@ interface SessionListItemProps {
 
   // Actions (menu hidden when all undefined)
   isPinned?: boolean;
+  /** Pinned in the provider's own app (Cursor App). Display only, read-only. */
+  isProviderPinned?: boolean;
   isArchived?: boolean;
   onTogglePin?: () => void;
   onToggleArchive?: () => void;
@@ -232,6 +235,7 @@ export function SessionListItem({
   customBadges,
   // Actions
   isPinned: isPinnedProp,
+  isProviderPinned = false,
   isArchived: isArchivedProp,
   onTogglePin,
   onToggleArchive,
@@ -470,6 +474,7 @@ export function SessionListItem({
     isSelected && "selected",
     isArchived && "archived",
     isPinned && "pinned",
+    isProviderPinned && !isPinned && "provider-pinned",
   ]
     .filter(Boolean)
     .join(" ");
@@ -519,6 +524,7 @@ export function SessionListItem({
                 {isNewSession && <ThinkingIndicator />}
                 {displayTitle}
                 {isGeneratingTitle && <SessionTitleGenerationStatus />}
+                {isProviderPinned && <ProviderPinBadge provider={provider} />}
                 {hasDraft && <span className="session-draft-badge">Draft</span>}
                 {isArchived && (
                   <span className="session-archived-badge">Archived</span>
@@ -657,6 +663,7 @@ export function SessionListItem({
                     className="session-list-item__usage-meta"
                   />
                   {creationIndicatorEl}
+                  {isProviderPinned && <ProviderPinBadge provider={provider} />}
                   {hasDraft && (
                     <span className="session-draft-badge">Draft</span>
                   )}

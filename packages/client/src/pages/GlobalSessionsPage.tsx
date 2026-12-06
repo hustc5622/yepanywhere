@@ -34,7 +34,7 @@ import { toUrlProjectId } from "../utils";
 const LONG_PRESS_MS = 500;
 
 // Status filter options
-type StatusFilter = "all" | "unread" | "pinned" | "archived";
+type StatusFilter = "all" | "unread" | "pinned" | "providerPinned" | "archived";
 
 // Age filter options (days)
 type AgeFilter = "3" | "7" | "14" | "30";
@@ -115,7 +115,7 @@ export function GlobalSessionsPage() {
       .split(",")
       .map((status) => (status === "starred" ? "pinned" : status))
       .filter((s): s is StatusFilter =>
-        ["all", "unread", "pinned", "archived"].includes(s),
+        ["all", "unread", "pinned", "providerPinned", "archived"].includes(s),
       );
   }, [searchParams]);
 
@@ -260,6 +260,10 @@ export function GlobalSessionsPage() {
             case "pinned":
               if (session.isStarred) matchesStatus = true;
               break;
+            case "providerPinned":
+              if (session.isProviderPinned && !session.isArchived)
+                matchesStatus = true;
+              break;
             case "archived":
               if (session.isArchived) matchesStatus = true;
               break;
@@ -300,6 +304,11 @@ export function GlobalSessionsPage() {
   // Track which sessions have unsent drafts
   const drafts = useDrafts();
 
+  const hasProviderPins =
+    (stats.providerPinnedCount ?? 0) > 0 ||
+    statusFilters.includes("providerPinned") ||
+    sessions.some((session) => session.isProviderPinned);
+
   // Build status filter options with global counts from server
   // When filtering by project, we don't have global stats, so omit counts
   const statusOptions = useMemo((): FilterOption<StatusFilter>[] => {
@@ -322,13 +331,24 @@ export function GlobalSessionsPage() {
         label: t("globalSessionsStatusPinned"),
         count: showCounts ? stats.starredCount : undefined,
       },
+      // Only offered when some session is pinned in a provider app (Cursor
+      // App), so users without Cursor do not see an always-empty filter.
+      ...(hasProviderPins
+        ? [
+            {
+              value: "providerPinned" as const,
+              label: t("globalSessionsStatusProviderPinned"),
+              count: showCounts ? stats.providerPinnedCount : undefined,
+            },
+          ]
+        : []),
       {
         value: "archived",
         label: t("globalSessionsStatusArchived"),
         count: showCounts ? stats.archivedCount : undefined,
       },
     ];
-  }, [stats, projectFilter, t]);
+  }, [stats, projectFilter, hasProviderPins, t]);
 
   // Build provider filter options with global counts from server
   // When filtering by project, we don't have global stats, so omit counts
@@ -948,6 +968,7 @@ export function GlobalSessionsPage() {
                         originator={session.originator}
                         sessionSource={session.source}
                         isPinned={session.isStarred}
+                        isProviderPinned={session.isProviderPinned}
                         isArchived={session.isArchived}
                         mode="card"
                         showContextUsage={false}

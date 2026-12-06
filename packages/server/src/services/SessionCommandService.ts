@@ -80,6 +80,7 @@ import type {
 import type { AgySessionReader } from "../sessions/agy-reader.js";
 import { CodexSessionReader } from "../sessions/codex-reader.js";
 import { computeCodexRollbackNumTurns } from "../sessions/codex-rollback.js";
+import { ensureCursorAcpSessionMaterialized } from "../sessions/cursor-host-store.js";
 import type { DshSessionReader } from "../sessions/dsh-reader.js";
 import type { GeminiSessionReader } from "../sessions/gemini-reader.js";
 import type { McodeSessionReader } from "../sessions/mcode-reader.js";
@@ -1378,6 +1379,9 @@ export class SessionCommandService {
       (providerName === "agy" && Boolean(body.resumeSessionAt));
     const runtimeFailure = await this.validateCursorRuntime(providerName);
     if (runtimeFailure) return runtimeFailure;
+    if (providerName === "cursor") {
+      await ensureCursorAcpSessionMaterialized(sessionId, project.path);
+    }
     const result = await this.deps.runtimeController.resumeSession({
       sessionId,
       projectPath: project.path,

@@ -1588,6 +1588,7 @@ export function createSessionsRoutes(deps: SessionsDeps): Hono {
         aiTitle: metadata?.aiTitle ?? sessionSummary?.aiTitle,
         isArchived: metadata?.isArchived,
         isStarred: metadata?.isStarred,
+        isProviderPinned: sessionSummary?.isProviderPinned,
         pendingInputType,
         activity: runtime.activity,
         runtime,

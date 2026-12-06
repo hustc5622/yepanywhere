@@ -85,6 +85,8 @@ export interface CachedSessionSummary {
    * single entry without re-reading provider metadata.
    */
   forkParentSessionId?: string;
+  /** Pinned in the provider's own app (e.g. Cursor App), not Yep's pin. */
+  isProviderPinned?: boolean;
   /**
    * True when the active branch ends on an unanswered user message or a
    * mid-stream assistant message — the last turn was interrupted (e.g. by a
@@ -739,6 +741,7 @@ export class SessionIndexService implements ISessionIndexService {
       ...(cached.forkParentSessionId
         ? { forkParentSessionId: cached.forkParentSessionId }
         : {}),
+      ...(cached.isProviderPinned ? { isProviderPinned: true } : {}),
     };
   }
 
@@ -772,6 +775,7 @@ export class SessionIndexService implements ISessionIndexService {
       createdBy: summary.createdBy,
       interrupted: summary.interrupted,
       forkParentSessionId: summary.forkParentSessionId,
+      ...(summary.isProviderPinned ? { isProviderPinned: true } : {}),
     };
   }
 

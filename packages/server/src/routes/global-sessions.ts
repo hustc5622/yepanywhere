@@ -157,6 +157,8 @@ export interface GlobalSessionItem {
   aiTitle?: string;
   isArchived?: boolean;
   isStarred?: boolean;
+  /** Pinned in the provider's own app (e.g. Cursor App); read-only in Yep. */
+  isProviderPinned?: boolean;
   /** SSH host alias for remote execution (undefined = local) */
   executor?: string;
   /** Explicit creation owner recorded by Yep metadata. */
@@ -203,6 +205,8 @@ export interface GlobalSessionStats {
   totalCount: number;
   unreadCount: number;
   starredCount: number;
+  /** Sessions pinned in the provider's own app (e.g. Cursor App). */
+  providerPinnedCount: number;
   archivedCount: number;
   /** Counts per provider (non-archived only) */
   providerCounts: Partial<Record<ProviderName, number>>;
@@ -246,6 +250,7 @@ function createEmptyStats(): GlobalSessionStats {
     totalCount: 0,
     unreadCount: 0,
     starredCount: 0,
+    providerPinnedCount: 0,
     archivedCount: 0,
     providerCounts: {},
     executorCounts: {},
@@ -254,7 +259,7 @@ function createEmptyStats(): GlobalSessionStats {
 
 function addSessionToStats(
   stats: GlobalSessionStats,
-  session: Pick<SessionSummary, "provider">,
+  session: Pick<SessionSummary, "provider" | "isProviderPinned">,
   options: {
     isArchived: boolean;
     isStarred: boolean;
@@ -274,6 +279,9 @@ function addSessionToStats(
       (stats.executorCounts[executorKey] ?? 0) + 1;
   }
   if (options.isStarred) stats.starredCount++;
+  if (session.isProviderPinned && !options.isArchived) {
+    stats.providerPinnedCount++;
+  }
 }
 
 function updatedAtMs(session: Pick<GlobalSessionItem, "updatedAt">): number {
@@ -774,7 +782,10 @@ export function createGlobalSessionsRoutes(deps: GlobalSessionsDeps): Hono {
           maxCandidates,
         );
         const coversProject = isCoverageCandidate(session);
-        const coversPinnedSession = includePinned && isStarred;
+        // Provider-app pins (Cursor App) are covered like Yep pins so an old
+        // pinned chat is not cut off by the ordinary recency page.
+        const coversPinnedSession =
+          includePinned && (isStarred || session.isProviderPinned === true);
         if (!entersTopSessions && !coversProject && !coversPinnedSession) {
           continue;
         }
@@ -833,6 +844,7 @@ export function createGlobalSessionsRoutes(deps: GlobalSessionsDeps): Hono {
           aiTitle,
           isArchived,
           isStarred,
+          ...(session.isProviderPinned ? { isProviderPinned: true } : {}),
           executor,
           createdBy,
           originChannel,

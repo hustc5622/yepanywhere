@@ -306,6 +306,12 @@ export class SessionArchiveService {
       sanitizePathPart(sessionId),
     );
     if (provider === "cursor") {
+      if (basename(sessionFilePath) === "session.sqlite") {
+        throw new ArchiveError(
+          "unsupported_provider",
+          "Cursor App daemon sessions are managed by Cursor App; archive them in Cursor App instead",
+        );
+      }
       if (
         basename(sessionFilePath) !== "store.db" ||
         basename(dirname(sessionFilePath)) !== sessionId
@@ -313,6 +319,12 @@ export class SessionArchiveService {
         throw new ArchiveError(
           "archive_failed",
           "Cursor session directory does not match the requested session",
+        );
+      }
+      if (basename(dirname(dirname(sessionFilePath))) !== "acp-sessions") {
+        throw new ArchiveError(
+          "unsupported_provider",
+          "Cursor CLI native sessions are read-only; only Yep ACP cursor sessions can be archived",
         );
       }
       return [

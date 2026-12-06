@@ -24,6 +24,7 @@ import {
 import { AcpCommandTracker } from "../../agent-commands/acp-commands.js";
 import { readAgentCommandCache } from "../../agent-commands/command-cache.js";
 import { getLogger } from "../../logging/logger.js";
+import { ensureCursorAcpSessionMaterialized } from "../../sessions/cursor-host-store.js";
 import { CURSOR_ACP_SESSIONS_DIR } from "../../sessions/cursor-reader.js";
 import { readCursorSessionDir } from "../../sessions/cursor-store.js";
 import { MessageQueue, getUserPromptProjection } from "../messageQueue.js";
@@ -352,6 +353,22 @@ export class CursorProvider implements AgentProvider {
       if (handoff?.sessionId) {
         sessionId = handoff.sessionId;
       } else if (options.resumeSessionId) {
+        const materialized = await ensureCursorAcpSessionMaterialized(
+          options.resumeSessionId,
+          options.cwd,
+        );
+        if (
+          materialized.status === "materialized" ||
+          materialized.status === "fast-forwarded"
+        ) {
+          log.info(
+            {
+              sessionId: options.resumeSessionId,
+              status: materialized.status,
+            },
+            "Cursor external session materialized for ACP resume",
+          );
+        }
         await client.loadSession(options.resumeSessionId, options.cwd);
         sessionId = options.resumeSessionId;
       } else {

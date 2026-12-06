@@ -20,16 +20,17 @@ Cursor 使用本机 `agent acp`，账号来自 Cursor CLI 的现有登录。新�
 
 - 等待 ACP 完成初始化并返回真实会话 ID，最长 30 秒，避免把临时 ID 交给上传/发送流程。
 - 回复、取消和失败都结束本轮；逐步转发正文，并复用已有提问、工具审批和计划审批面板。单次批准不会升级为永久授权。
-- 历史读取 `~/.cursor/acp-sessions/<id>/store.db`，保留工具调用、参数、结果和失败状态；缓存修订包含 SQLite WAL 与元数据。Cursor 有些模型仅在历史里保存加密思考签名，不能从签名恢复思考正文。
+- 历史同时只读支持三类本机原生会话存储：`~/.cursor/acp-sessions/<id>/store.db`（`agent acp`）、`~/.grok/agent-host-daemon/sessions/<id>/session.sqlite`（Cursor App 3.32+ Agents 界面 / Molten 守护进程，兼容 `manifestVersion: 1` 与 `manifestVersion: 2` 线性拆分根结构，自动过滤 `data.sqlite` 中记录的 `subagentChild` / `sideChat` 子会话及已归档会话）以及 `~/.cursor/chats/<md5(cwd)>/<id>/store.db`（终端交互式 `agent`）；保留工具调用、参数、结果和失败状态，缓存修订同时追踪 SQLite WAL 与 `meta.json`。在 Yep 中对来自 Cursor App 或交互终端的会话发送后续消息时，会在调用 `agent acp` `session/load` 前只读将其物化（或在未分叉时增量追平）到 `~/.cursor/acp-sessions/<id>/{meta.json,store.db}` 以完成无缝接管；若需在终端使用 `agent --resume <id>` 接管 Cursor App 会话，可执行 `npx tsx scripts/import-cursor-app-sessions.ts --session <id>`。Cursor 有些模型仅在历史里保存加密思考签名，不能从签名恢复思考正文。
+- Cursor App 置顶只读同步：守护进程 `sessions/<id>/meta.json` 的 `pinnedAtMs`（Cursor App 侧栏 Pin，取消置顶写 `null`）透传为会话的 `isProviderPinned`，与 Yep 自己的置顶（`isStarred`，存于 `session-metadata.json`）完全独立：Yep 不写回 Cursor，Yep 内置顶/取消置顶也不改变 Cursor 的状态。会话被物化到 `acp-sessions` 后仍沿用守护进程记录的置顶。展示上，侧栏和全部会话页按 Yep 置顶 → Cursor 置顶 → 其余排序，旧的 Cursor 置顶会话与 Yep 置顶一样不受 24 小时/年龄窗口和首屏分页截断（`includePinned`），并用 Cursor 紫色描边徽标区分于 Yep 的绿色置顶；全部会话页仅在存在此类会话时出现「Cursor 内置顶」筛选，自动归档同样跳过它们。置顶只改写 `meta.json`、不改变 `updatedAtMs`，因此不会把会话当作新活动顶到列表最前；会话索引把置顶位并入缓存指纹（scope `multi-source-v3`）以便及时失效。
 - 上下文用量从最新根节点 `ConversationStateStructure.token_details` 读取 `used_tokens`、`max_tokens` 和 `breakdown`，输入框显示用量，点击查看原生分类估算。现有展示流读取到新快照后推送用量，重连时重放最近值，不增加独立轮询或模型请求。只跟随最新根，压缩后允许数值下降，不累加历史根或子智能体。协议已对照本机 CLI `2026.10.01-e373342` 的 `index.js` 与只读数据库核实；缺失/不兼容时不虚构用量或窗口，不把 Desktop 的窗口配置直接套给 CLI。持久化分类快照必须与当前总量和窗口一致，否则只显示总量。
 - 展开实时思考时按 ACP 消息 ID 读取有大小上限的正文缓存；Web 重启或缓存失效后，从保留期内的 runtime 日志恢复。原生数据库的哈希 ID 不用于查找实时消息。若日志也已淘汰，不推测或还原加密思考。
 - 思考作为独立时间线条目展示，只有两段思考或正文之间的连续工具调用才合并成集合。历史补回思考时按具体 `toolCallId` 拆分集合；正文定位跟随同一流式消息的完整内容，不能固定在最早的短片段。思考恢复和详情读取使用会话范围的 `allProcesses` 日志查询，覆盖续聊前的运行进程；普通断线重放仍只使用最新进程及其序号。
 - 原生历史通常不含工具起止时间。工具计时按 `turnId + toolCallId` 从实时状态和保留日志补齐，优先使用消息时间，缺失时使用日志接收时间；展示的是 Yep 观察到的调用至结果间隔，集合按各调用耗时求和（并行调用分别计入）。原生历史刷新后保留计时，重复更新不重置开始时间或延长结束时间；仅有结果或起止时间相同的记录不推算耗时。
 - Cursor 会将部分后端错误输出为独立正文（例如 `Error: RetriableError: [resource_exhausted] Error`），再返回 `end_turn`。Yep 将这类已知错误记为失败，并从旧 runtime 日志恢复错误提示；不会因此自动续发可能带有写操作的任务。
-- 手动归档移动完整会话目录，包含 `store.db`、WAL/SHM、`meta.json` 及附件；恢复同样按目录进行，原位置存在时拒绝覆盖。执行中的会话仍遵守通用归档限制。
+- 手动归档移动完整 `acp-sessions` 会话目录，包含 `store.db`、WAL/SHM、`meta.json` 及附件；恢复同样按目录进行，原位置存在时拒绝覆盖。尚未物化到 `acp-sessions` 的 Cursor App 守护进程会话（`session.sqlite`）由 Cursor App 管理，Yep 不直接移动其目录。执行中的会话仍遵守通用归档限制。
 - ACP 流式 UUID 与原生历史 ID 不同，通过原生会话内的回合序号限定对齐范围，避免把上一轮相同回答误认为本轮已经落盘。
 - 外置 runtime 在状态接口公布已启用 provider 和 Cursor 接入版本。仅包含 provider 名称不能证明已加载最新修复；版本过旧时提示更新，API 返回带错误码的 503。需要在允许中断活跃会话的窗口更新 runtime，不能只更新 Web。
-- IDE 聊天、Cloud Agents、会话分支和多账号切换不在当前接入范围内。
+- 旧版 VS Code 侧栏聊天（`state.vscdb`）、Cloud Agents、会话分支和多账号切换不在当前接入范围内。
 
 ## 参考
 

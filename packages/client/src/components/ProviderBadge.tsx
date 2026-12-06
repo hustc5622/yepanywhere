@@ -46,6 +46,14 @@ const PROVIDER_LABELS: Record<LiveProviderName, string> = {
   dsh: "dsh",
 };
 
+/** Short product label for a provider (e.g. "Cursor"); undefined when unknown. */
+export function getProviderLabel(
+  provider: ProviderName | null | undefined,
+): string | undefined {
+  if (!provider) return undefined;
+  return PROVIDER_LABELS[provider as LiveProviderName];
+}
+
 interface ProviderBadgeProps {
   provider: ProviderName;
   /** Show as small dot only (for sidebar) vs full badge (for header) */

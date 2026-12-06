@@ -13,7 +13,10 @@ import { useSidebarNavPreference } from "../hooks/useSidebarPreference";
 import { useI18n } from "../i18n";
 import { activityBus } from "../lib/activityBus";
 import { formatSmartTime } from "../lib/datetime";
-import { compareSessionsByPinAndUpdatedAt } from "../lib/sessionOrdering";
+import {
+  compareSessionsByPinAndUpdatedAt,
+  isSessionPinnedAnywhere,
+} from "../lib/sessionOrdering";
 import {
   type SessionStatusRollup,
   addToSessionStatusRollup,
@@ -215,6 +218,7 @@ const SidebarSessionItem = memo(function SidebarSessionItem({
       lastErrorMessage={session.lastErrorMessage}
       retryStatus={session.retryStatus}
       isPinned={session.isStarred}
+      isProviderPinned={session.isProviderPinned}
       isArchived={session.isArchived}
       mode="compact"
       isCurrent={isCurrent}
@@ -482,9 +486,10 @@ export function Sidebar({
     };
   }, [isResizing, onResize, onResizeEnd]);
 
-  // Sessions updated in the last 24 hours, plus every pinned session. An old
-  // pin is elevated into its project's recent card instead of living in a
-  // second, independently maintained collection.
+  // Sessions updated in the last 24 hours, plus every pinned session (Yep pins
+  // and pins made in the provider's app, e.g. Cursor App). An old pin is
+  // elevated into its project's recent card instead of living in a second,
+  // independently maintained collection.
   // Ordering is applied after grouping by each project's latest activity.
   const recentSessions = useMemo(() => {
     const oneDayAgo = Date.now() - 24 * 60 * 60 * 1000;
@@ -493,7 +498,7 @@ export function Sidebar({
     return globalSessions.filter(
       (s) =>
         !s.isArchived &&
-        (s.isStarred || isWithinLastDay(new Date(s.updatedAt))),
+        (isSessionPinnedAnywhere(s) || isWithinLastDay(new Date(s.updatedAt))),
     );
   }, [globalSessions]);
 
@@ -504,7 +509,7 @@ export function Sidebar({
 
     return globalSessions.filter(
       (s) =>
-        !s.isStarred &&
+        !isSessionPinnedAnywhere(s) &&
         !s.isArchived &&
         isOlderThanOneDay(new Date(s.updatedAt)),
     );

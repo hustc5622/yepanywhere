@@ -1,6 +1,4 @@
-import { readdir, stat } from "node:fs/promises";
-import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import {
   type AgentMapping,
   type ContextUsage,
@@ -14,10 +12,18 @@ import { canonicalizeProjectPath } from "../projects/paths.js";
 import { cursorStreamError } from "../sdk/providers/cursor-errors.js";
 import type { SessionSummary } from "../supervisor/types.js";
 import {
-  getCursorSessionFileStats,
-  readCursorSessionDir,
-  readCursorSessionMeta,
-} from "./cursor-store.js";
+  CURSOR_ACP_SESSIONS_DIR,
+  CURSOR_CHATS_DIR,
+  type CursorMultiSourceOptions,
+  type CursorSessionLocation,
+  findCursorSessionLocation,
+  isPathSafeCursorSessionId,
+  listCursorSessionLocations,
+  resolveCursorHostDaemonDirs,
+  resolveCursorHostSessionsDirs,
+  resolveCursorSourceRoots,
+} from "./cursor-host-store.js";
+import { readCursorSessionDir } from "./cursor-store.js";
 import type {
   GetSessionOptions,
   ISessionReader,
@@ -26,42 +32,103 @@ import type {
 } from "./types.js";
 import { createSessionQuestion } from "./user-questions.js";
 
-export const CURSOR_ACP_SESSIONS_DIR = join(
-  process.env.CURSOR_CONFIG_DIR?.trim() || join(homedir(), ".cursor"),
-  "acp-sessions",
-);
+export {
+  CURSOR_ACP_SESSIONS_DIR,
+  CURSOR_CHATS_DIR,
+  resolveCursorHostDaemonDirs,
+  resolveCursorHostSessionsDirs,
+};
 
 const CURSOR_SESSION_FILES = new Set([
   "store.db",
   "store.db-wal",
   "store.db-shm",
+  "session.sqlite",
+  "session.sqlite-wal",
+  "session.sqlite-shm",
   "meta.json",
 ]);
 
-/** Session id is the parent directory of store.db, its WAL, or meta.json. */
+const CURSOR_ROOT_DIR_NAMES = new Set([
+  "acp-sessions",
+  "sessions",
+  "chats",
+  ".",
+]);
+
+/** Session id is the parent directory of store.db, session.sqlite, its WAL, or meta.json. */
 export function cursorSessionIdFromWatchPath(filePath: string): string | null {
   if (!CURSOR_SESSION_FILES.has(basename(filePath))) return null;
   const sessionId = basename(dirname(filePath));
-  if (!sessionId || sessionId === "acp-sessions" || sessionId === ".") {
+  if (
+    !sessionId ||
+    CURSOR_ROOT_DIR_NAMES.has(sessionId) ||
+    !isPathSafeCursorSessionId(sessionId)
+  ) {
     return null;
   }
   return sessionId;
 }
 
+/**
+ * Change fingerprint for the session index. Pinning in Cursor App rewrites only
+ * the daemon `meta.json`, which may belong to a sibling source (a chat Yep
+ * already mirrored into `acp-sessions`). Folding the pin bit into the size
+ * makes those toggles invalidate cached summaries without moving `mtime`,
+ * which would reorder the session as if it had new activity.
+ */
+function cursorLocationStats(location: CursorSessionLocation): {
+  mtime: number;
+  size: number;
+} {
+  return {
+    mtime: location.mtime,
+    size: location.size + (location.pinnedAtMs !== undefined ? 1 : 0),
+  };
+}
+
 export interface CursorSessionReaderOptions {
   sessionsDir?: string;
+  hostDaemonDirs?: string[];
+  chatsDir?: string | null;
   projectPath?: string;
 }
 
 export class CursorSessionReader implements ISessionReader {
   private readonly sessionsDir: string;
+  private readonly hostDaemonDirs: string[] | undefined;
+  private readonly chatsDir: string | null | undefined;
   private readonly projectPath: string | undefined;
 
   constructor(options: CursorSessionReaderOptions = {}) {
     this.sessionsDir = options.sessionsDir ?? CURSOR_ACP_SESSIONS_DIR;
+    this.hostDaemonDirs = options.hostDaemonDirs;
+    this.chatsDir = options.chatsDir;
     this.projectPath = options.projectPath
       ? canonicalizeProjectPath(options.projectPath)
       : undefined;
+  }
+
+  private sourceOptions(
+    overrideSessionsDir?: string,
+  ): CursorMultiSourceOptions {
+    if (
+      overrideSessionsDir &&
+      resolve(overrideSessionsDir) !== resolve(this.sessionsDir)
+    ) {
+      return {
+        sessionsDir: overrideSessionsDir,
+        hostDaemonDirs: [],
+        chatsDir: null,
+        projectPath: this.projectPath,
+      };
+    }
+    return {
+      sessionsDir: this.sessionsDir,
+      hostDaemonDirs: this.hostDaemonDirs,
+      chatsDir: this.chatsDir,
+      projectPath: this.projectPath,
+    };
   }
 
   async listSessions(projectId: UrlProjectId): Promise<SessionSummary[]> {
@@ -116,75 +183,70 @@ export class CursorSessionReader implements ISessionReader {
   }
 
   async getSessionFilePath(sessionId: string): Promise<string | null> {
-    const dbPath = join(this.sessionsDir, sessionId, "store.db");
-    try {
-      await stat(dbPath);
-      return dbPath;
-    } catch {
-      return null;
-    }
+    const location = await findCursorSessionLocation(
+      sessionId,
+      this.sourceOptions(),
+    );
+    return location?.dbPath ?? null;
   }
 
   async getSessionFileStats(
     sessionId: string,
   ): Promise<{ mtime: number; size: number } | null> {
-    return getCursorSessionFileStats(join(this.sessionsDir, sessionId));
+    const location = await findCursorSessionLocation(
+      sessionId,
+      this.sourceOptions(),
+    );
+    return location ? cursorLocationStats(location) : null;
   }
 
   async listSessionFiles(sessionDir: string): Promise<SessionFileEntry[]> {
-    const entries = await readSessionDirs(sessionDir);
-    const files: SessionFileEntry[] = [];
-    for (const sessionId of entries) {
-      try {
-        // Every project scope shares one sessions directory. Listing only
-        // this project's sessions keeps each scope from opening every other
-        // project's store.db and from being dirtied by their writes.
-        if (!(await this.metaMatchesProject(join(sessionDir, sessionId))))
-          continue;
-        const info = await getCursorSessionFileStats(
-          join(sessionDir, sessionId),
-        );
-        if (!info) continue;
-        files.push({
-          sessionId,
-          filePath: join(sessionDir, sessionId, "store.db"),
-          mtime: info.mtime,
-          size: info.size,
-        });
-      } catch {
-        // meta-only sessions are not durable history.
-      }
-    }
-    return files;
+    const locations = await listCursorSessionLocations(
+      this.sourceOptions(sessionDir),
+    );
+    return locations.map((loc) => ({
+      sessionId: loc.sessionId,
+      filePath: loc.dbPath,
+      ...cursorLocationStats(loc),
+    }));
   }
 
   getIndexScopeKey(sessionDir: string): string {
-    // Rebuild older summaries (pre-usage, pre-turn-status) even for sessions
-    // whose database is unchanged.
-    return `cursor::${sessionDir}::${this.projectPath ?? "*"}::turn-status-v1`;
+    const roots = resolveCursorSourceRoots(this.sourceOptions(sessionDir));
+    const version =
+      roots.hostDaemonDirs.length > 0 || roots.chatsDir !== null
+        ? "multi-source-v3"
+        : "turn-status-v1";
+    return `cursor::${sessionDir}::${this.projectPath ?? "*"}::${version}`;
   }
 
   private async loadOne(sessionId: string) {
-    const sessionDir = join(this.sessionsDir, sessionId);
-    if (!(await this.metaMatchesProject(sessionDir))) return null;
-    const session = await readCursorSessionDir(sessionDir);
-    if (!session || !this.matchesProject(session.cwd)) return null;
-    return session;
-  }
-
-  /** Project check from meta.json alone, before any store.db is opened. */
-  private async metaMatchesProject(sessionDir: string): Promise<boolean> {
-    if (!this.projectPath) return true;
-    const meta = await readCursorSessionMeta(sessionDir);
-    return meta !== null && this.matchesProject(meta.cwd);
+    const location = await findCursorSessionLocation(
+      sessionId,
+      this.sourceOptions(),
+    );
+    if (!location) return null;
+    const session = await readCursorSessionDir(location.sessionDir, {
+      allowMissingMeta: location.kind === "chat",
+      fallbackCwd: location.cwd,
+    });
+    if (!session || session.isArchived || !this.matchesProject(session.cwd)) {
+      return null;
+    }
+    return { ...session, pinnedAtMs: location.pinnedAtMs };
   }
 
   private async loadProjectSessions() {
-    const ids = await readSessionDirs(this.sessionsDir);
+    const locations = await listCursorSessionLocations(this.sourceOptions());
     const sessions = [];
-    for (const sessionId of ids) {
-      const session = await this.loadOne(sessionId);
-      if (session) sessions.push(session);
+    for (const location of locations) {
+      const session = await readCursorSessionDir(location.sessionDir, {
+        allowMissingMeta: location.kind === "chat",
+        fallbackCwd: location.cwd,
+      });
+      if (session && !session.isArchived && this.matchesProject(session.cwd)) {
+        sessions.push({ ...session, pinnedAtMs: location.pinnedAtMs });
+      }
     }
     return sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
@@ -192,17 +254,6 @@ export class CursorSessionReader implements ISessionReader {
   private matchesProject(cwd: string): boolean {
     if (!this.projectPath) return true;
     return canonicalizeProjectPath(cwd) === this.projectPath;
-  }
-}
-
-async function readSessionDirs(sessionsDir: string): Promise<string[]> {
-  try {
-    const entries = await readdir(sessionsDir, { withFileTypes: true });
-    return entries
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name);
-  } catch {
-    return [];
   }
 }
 
@@ -214,6 +265,7 @@ function toSummary(
     updatedAt: string;
     messages: CursorSessionContent["messages"];
     contextUsage?: ContextUsage;
+    pinnedAtMs?: number;
   },
   projectId: UrlProjectId,
 ): SessionSummary {
@@ -242,6 +294,7 @@ function toSummary(
     provider: "cursor",
     contextUsage: session.contextUsage,
     lastTurnStatus: deriveCursorLastTurnStatus(session.messages),
+    ...(session.pinnedAtMs !== undefined ? { isProviderPinned: true } : {}),
   };
 }
 

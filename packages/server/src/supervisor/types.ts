@@ -123,6 +123,8 @@ export interface SessionSummary {
   isArchived?: boolean;
   /** Whether the session is pinned (legacy field name) */
   isStarred?: boolean;
+  /** Whether the session is pinned in the native provider app (e.g. Cursor App), distinct from Yep's own pin */
+  isProviderPinned?: boolean;
   /** Context usage from the last assistant message */
   contextUsage?: ContextUsage;
   /** Cumulative input/output/cache token spend across the whole session.

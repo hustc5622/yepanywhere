@@ -68,4 +68,43 @@ describe("compareSessionsByPinAndUpdatedAt", () => {
       ),
     ).toBe(false);
   });
+
+  it("ranks Yep pins above Cursor App pins above ordinary sessions", () => {
+    const sessions = [
+      { id: "ordinary", updatedAt: "2026-12-04T12:00:00.000Z" },
+      {
+        id: "cursor-pin",
+        updatedAt: "2026-11-01T12:00:00.000Z",
+        isProviderPinned: true,
+      },
+      {
+        id: "yep-pin",
+        updatedAt: "2026-10-01T12:00:00.000Z",
+        isStarred: true,
+      },
+      {
+        id: "both-pins",
+        updatedAt: "2026-09-01T12:00:00.000Z",
+        isStarred: true,
+        isProviderPinned: true,
+      },
+    ];
+
+    expect(
+      [...sessions]
+        .sort(compareSessionsByPinAndUpdatedAt)
+        .map((session) => session.id),
+    ).toEqual(["yep-pin", "both-pins", "cursor-pin", "ordinary"]);
+  });
+
+  it("keeps old Cursor App pins visible in the age window", () => {
+    const now = new Date("2026-12-05T01:00:00.000Z").getTime();
+    expect(
+      isSessionVisibleInAgeWindow(
+        { updatedAt: "2026-11-01T00:00:00.000Z", isProviderPinned: true },
+        7,
+        now,
+      ),
+    ).toBe(true);
+  });
 });

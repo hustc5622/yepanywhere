@@ -338,7 +338,9 @@ export class FileWatcher {
       case "pi":
         return relativePath.endsWith(".jsonl") ? "session" : "other";
       case "cursor":
-        return /(?:^|\/)(?:store\.db(?:-wal)?|meta\.json)$/.test(relativePath)
+        return /(?:^|[\\/])(?:(?:store\.db|session\.sqlite)(?:-wal)?|meta\.json)$/.test(
+          relativePath,
+        )
           ? "session"
           : "other";
       case "mcode":

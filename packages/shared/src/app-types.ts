@@ -930,6 +930,8 @@ export interface AppSessionSummary {
   aiTitle?: string;
   isArchived?: boolean;
   isStarred?: boolean;
+  /** True when pinned in the native provider app (e.g. Cursor App), distinct from Yep's own pin (`isStarred`). */
+  isProviderPinned?: boolean;
   contextUsage?: ContextUsage;
   /** Cumulative token spend across the whole session. */
   cumulativeUsage?: ContextCumulativeUsage;

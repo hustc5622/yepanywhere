@@ -14063,6 +14063,34 @@ button.context-usage-indicator--button:focus-visible {
   margin-top: 2px;
 }
 
+/* Pinned in the provider's own app (Cursor App). Read-only in Yep, so it uses
+   the provider accent and an outline instead of Yep's filled green pin. */
+.session-list-item--compact.provider-pinned {
+  border-radius: var(--radius-sm);
+  box-shadow: inset 2px 0 0
+    color-mix(in srgb, var(--provider-cursor) 55%, transparent);
+}
+
+.session-list-item--card.provider-pinned .session-list-item__link {
+  border: 1px dashed
+    color-mix(in srgb, var(--provider-cursor) 40%, var(--border-subtle));
+}
+
+.session-provider-pin-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  padding: 0 4px;
+  border: 1px solid color-mix(in srgb, var(--provider-cursor) 45%, transparent);
+  border-radius: var(--radius-sm);
+  color: var(--provider-cursor);
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
 /* Draft badge */
 .session-draft-badge {
   font-size: var(--font-size-xs);

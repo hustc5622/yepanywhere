@@ -321,6 +321,7 @@ describe("Global Sessions Routes", () => {
         totalCount: 0,
         unreadCount: 0,
         starredCount: 0,
+        providerPinnedCount: 0,
         archivedCount: 0,
         providerCounts: {},
         executorCounts: {},
