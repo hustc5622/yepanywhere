@@ -5,6 +5,7 @@
  * State is persisted to a JSON file for durability across server restarts.
  */
 
+import { type FSWatcher, watch } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type {
@@ -103,6 +104,10 @@ export class SessionMetadataService {
   private sessionIdAliases = new Map<string, string>();
   private savePromise: Promise<void> | null = null;
   private pendingSave = false;
+  private diskMtimeMs = 0;
+  private watcher: FSWatcher | null = null;
+  /** Session IDs modified/cleared in memory since the last completed save. */
+  private dirtySessionIds = new Set<string>();
 
   constructor(options: SessionMetadataServiceOptions = {}) {
     this.dataDir =
@@ -130,7 +135,11 @@ export class SessionMetadataService {
       await fs.mkdir(this.dataDir, { recursive: true });
 
       // Try to load existing state
-      const content = await fs.readFile(this.filePath, "utf-8");
+      const [content, info] = await Promise.all([
+        fs.readFile(this.filePath, "utf-8"),
+        fs.stat(this.filePath),
+      ]);
+      this.diskMtimeMs = info.mtimeMs;
       const parsed = JSON.parse(content) as SessionMetadataState;
       console.log(
         `[SessionMetadataService] Loaded ${Object.keys(parsed.sessions).length} sessions from disk`,
@@ -168,6 +177,94 @@ export class SessionMetadataService {
         version: CURRENT_VERSION,
       };
       this.sessionIdAliases.clear();
+    }
+
+    await this.consumePendingPatch();
+    this.startDiskWatcher();
+  }
+
+  private startDiskWatcher(): void {
+    this.watcher?.close();
+    this.watcher = null;
+    try {
+      const targetName = path.basename(this.filePath);
+      const watcher = watch(this.dataDir, (_eventType, filename) => {
+        if (filename && filename.toString() !== targetName) return;
+        if (this.savePromise) return;
+        void this.syncFromDiskIfChanged();
+      });
+      watcher.on("error", () => {
+        if (this.watcher === watcher) {
+          this.watcher = null;
+        }
+        watcher.close();
+      });
+      watcher.unref();
+      this.watcher = watcher;
+    } catch {
+      // Best-effort live sync for external administrative updates.
+    }
+  }
+
+  dispose(): void {
+    this.watcher?.close();
+    this.watcher = null;
+  }
+
+  async syncFromDiskIfChanged(
+    excludeSessionIds?: ReadonlySet<string>,
+  ): Promise<boolean> {
+    try {
+      const info = await fs.stat(this.filePath);
+      if (info.mtimeMs <= this.diskMtimeMs) return false;
+      const raw = await fs.readFile(this.filePath, "utf-8");
+      const parsed = JSON.parse(raw) as Partial<SessionMetadataState>;
+      this.diskMtimeMs = info.mtimeMs;
+      let changed = false;
+      for (const [sessionId, patch] of Object.entries(parsed.sessions ?? {})) {
+        if (!patch || typeof patch !== "object") continue;
+        if (
+          this.dirtySessionIds.has(sessionId) ||
+          excludeSessionIds?.has(sessionId)
+        ) {
+          continue;
+        }
+        const current = this.state.sessions[sessionId];
+        const merged = { ...current, ...patch };
+        if (JSON.stringify(current) !== JSON.stringify(merged)) {
+          this.state.sessions[sessionId] = merged;
+          changed = true;
+        }
+      }
+      return changed;
+    } catch {
+      return false;
+    }
+  }
+
+  private async consumePendingPatch(): Promise<void> {
+    const pendingPath = path.join(
+      this.dataDir,
+      "session-metadata.pending.json",
+    );
+    try {
+      const raw = await fs.readFile(pendingPath, "utf-8");
+      const parsed = JSON.parse(raw) as Partial<SessionMetadataState>;
+      let changed = false;
+      for (const [sessionId, patch] of Object.entries(parsed.sessions ?? {})) {
+        if (!patch || typeof patch !== "object") continue;
+        this.updateSessionMetadata(sessionId, (current) => ({
+          ...current,
+          ...patch,
+        }));
+        changed = true;
+      }
+      await fs.unlink(pendingPath).catch(() => undefined);
+      if (changed) {
+        await this.save();
+      }
+    } catch {
+      // Optional one-shot patch file absent or unreadable.
     }
   }
 
@@ -568,6 +665,9 @@ export class SessionMetadataService {
     delete this.state.sessions[oldSessionId];
     delete this.state.sessions[resolvedOldSessionId];
     this.state.sessions[resolvedNewSessionId] = mergedMetadata;
+    this.dirtySessionIds.add(oldSessionId);
+    this.dirtySessionIds.add(resolvedOldSessionId);
+    this.dirtySessionIds.add(resolvedNewSessionId);
     await this.save();
   }
 
@@ -695,6 +795,7 @@ export class SessionMetadataService {
     } else {
       this.state.sessions[resolvedSessionId] = cleaned;
     }
+    this.dirtySessionIds.add(resolvedSessionId);
   }
 
   private resolveSessionId(sessionId: string): string {
@@ -723,6 +824,7 @@ export class SessionMetadataService {
     if (this.state.sessions[resolvedSessionId]) {
       const { [resolvedSessionId]: _, ...rest } = this.state.sessions;
       this.state.sessions = rest;
+      this.dirtySessionIds.add(resolvedSessionId);
       await this.save();
     }
   }
@@ -749,10 +851,23 @@ export class SessionMetadataService {
   }
 
   private async doSave(): Promise<void> {
+    const savingDirty = new Set(this.dirtySessionIds);
+    this.dirtySessionIds.clear();
+    const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
     try {
+      await this.syncFromDiskIfChanged(savingDirty);
       const content = JSON.stringify(this.state, null, 2);
-      await fs.writeFile(this.filePath, content, "utf-8");
+      await fs.writeFile(tmpPath, content, "utf-8");
+      await fs.rename(tmpPath, this.filePath);
+      const info = await fs.stat(this.filePath).catch(() => null);
+      if (info) {
+        this.diskMtimeMs = info.mtimeMs;
+      }
     } catch (error) {
+      for (const id of savingDirty) {
+        this.dirtySessionIds.add(id);
+      }
+      await fs.unlink(tmpPath).catch(() => undefined);
       console.error("[SessionMetadataService] Failed to save state:", error);
       throw error;
     }

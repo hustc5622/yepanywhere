@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -17,6 +17,7 @@ describe("SessionMetadataService", () => {
   });
 
   afterEach(async () => {
+    service.dispose();
     await rm(testDir, { recursive: true, force: true });
   });
 
@@ -843,6 +844,49 @@ describe("SessionMetadataService", () => {
 
       expect(service.getExecutor("session-1")).toBeUndefined();
       expect(service.getMetadata("session-1")).toBeUndefined();
+    });
+  });
+
+  describe("disk sync conflict protection", () => {
+    it("does not resurrect cleared or unstarred fields during save when disk mtime advanced", async () => {
+      await service.initialize();
+      await service.setStarred("session-a", true);
+      await service.setTitle("session-b", "Will be cleared");
+
+      // Simulate an external writer updating session-metadata.json with a newer
+      // mtime and adding an unrelated session-c while still holding old state
+      // for session-a and session-b.
+      const diskState = JSON.parse(
+        await readFile(service.getFilePath(), "utf-8"),
+      );
+      diskState.sessions["session-c"] = { customTitle: "External Session" };
+      await writeFile(
+        service.getFilePath(),
+        JSON.stringify(diskState, null, 2),
+        "utf-8",
+      );
+      const future = new Date(Date.now() + 10_000);
+      await utimes(service.getFilePath(), future, future);
+
+      // Now unstar session-a and clear session-b in memory -> doSave must not
+      // resurrect their old values from disk, while still keeping session-c.
+      await service.setStarred("session-a", false);
+      await service.clearSession("session-b");
+
+      expect(service.getMetadata("session-a")).toBeUndefined();
+      expect(service.getMetadata("session-b")).toBeUndefined();
+      expect(service.getMetadata("session-c")).toEqual({
+        customTitle: "External Session",
+      });
+
+      const persisted = JSON.parse(
+        await readFile(service.getFilePath(), "utf-8"),
+      );
+      expect(persisted.sessions["session-a"]).toBeUndefined();
+      expect(persisted.sessions["session-b"]).toBeUndefined();
+      expect(persisted.sessions["session-c"]).toEqual({
+        customTitle: "External Session",
+      });
     });
   });
 });

@@ -554,4 +554,39 @@ describe("NotificationService", () => {
       expect(service.getAllLastSeen()).not.toHaveProperty("temporary-id");
     });
   });
+
+  describe("external disk sync", () => {
+    it("merges newer external notifications.json updates instead of overwriting them on save", async () => {
+      await service.initialize();
+      await service.markSeen("session-live", "2099-01-01T00:00:00.000Z");
+
+      const externalState = {
+        version: 2,
+        lastSeen: {
+          "session-live": { timestamp: "2099-01-01T00:00:00.000Z" },
+          "session-bulk-read": { timestamp: "2099-01-02T00:00:00.000Z" },
+        },
+        needsReview: {},
+      };
+      const filePath = join(testDir, "notifications.json");
+      await fs.writeFile(filePath, JSON.stringify(externalState, null, 2));
+      const future = new Date((await fs.stat(filePath)).mtimeMs + 2000);
+      await fs.utimes(filePath, future, future);
+
+      await service.markSeen("session-next", "2099-01-03T00:00:00.000Z");
+
+      expect(service.getLastSeen("session-bulk-read")).toEqual({
+        timestamp: "2099-01-02T00:00:00.000Z",
+      });
+      const persisted = JSON.parse(await fs.readFile(filePath, "utf-8")) as {
+        lastSeen: Record<string, { timestamp: string }>;
+      };
+      expect(persisted.lastSeen["session-bulk-read"]?.timestamp).toBe(
+        "2099-01-02T00:00:00.000Z",
+      );
+      expect(persisted.lastSeen["session-next"]?.timestamp).toBe(
+        "2099-01-03T00:00:00.000Z",
+      );
+    });
+  });
 });

@@ -5,6 +5,7 @@
  * State is persisted to a JSON file for durability across server restarts.
  */
 
+import { type FSWatcher, watch } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { RecentEntry } from "../recents/index.js";
@@ -51,6 +52,8 @@ export class NotificationService {
   private eventBus?: EventBus;
   private savePromise: Promise<void> | null = null;
   private pendingSave = false;
+  private diskMtimeMs = 0;
+  private watcher: FSWatcher | null = null;
 
   constructor(options: NotificationServiceOptions = {}) {
     this.dataDir =
@@ -78,7 +81,11 @@ export class NotificationService {
       await fs.mkdir(this.dataDir, { recursive: true });
 
       // Try to load existing state
-      const content = await fs.readFile(this.filePath, "utf-8");
+      const [content, info] = await Promise.all([
+        fs.readFile(this.filePath, "utf-8"),
+        fs.stat(this.filePath),
+      ]);
+      this.diskMtimeMs = info.mtimeMs;
       const parsed = JSON.parse(content) as NotificationState;
 
       // Validate and migrate if needed
@@ -110,6 +117,112 @@ export class NotificationService {
         needsReview: {},
         version: CURRENT_VERSION,
       };
+    }
+
+    await this.consumePendingPatch();
+    this.startDiskWatcher();
+  }
+
+  private async consumePendingPatch(): Promise<void> {
+    const pendingPath = path.join(this.dataDir, "notifications.pending.json");
+    try {
+      const raw = await fs.readFile(pendingPath, "utf-8");
+      const parsed = JSON.parse(raw) as Partial<NotificationState>;
+      let changed = false;
+      for (const [sessionId, entry] of Object.entries(parsed.lastSeen ?? {})) {
+        if (!entry?.timestamp) continue;
+        if (
+          this.recordSeenInMemory(sessionId, entry.timestamp, {
+            messageId: entry.messageId,
+            clearNeedsReview: true,
+          })
+        ) {
+          changed = true;
+        }
+      }
+      await fs.unlink(pendingPath).catch(() => undefined);
+      if (changed) {
+        await this.save();
+      }
+    } catch {
+      // Optional one-shot patch file absent or unreadable.
+    }
+  }
+
+  private startDiskWatcher(): void {
+    this.watcher?.close();
+    this.watcher = null;
+    try {
+      const targetName = path.basename(this.filePath);
+      const watcher = watch(this.dataDir, (_eventType, filename) => {
+        if (filename && filename.toString() !== targetName) return;
+        if (this.savePromise) return;
+        void this.syncFromDiskIfChanged();
+      });
+      watcher.on("error", () => {
+        if (this.watcher === watcher) {
+          this.watcher = null;
+        }
+        watcher.close();
+      });
+      watcher.unref();
+      this.watcher = watcher;
+    } catch {
+      // Best-effort live sync for external administrative updates.
+    }
+  }
+
+  dispose(): void {
+    this.watcher?.close();
+    this.watcher = null;
+  }
+
+  /**
+   * Merge newer read markers written externally to notifications.json so CLI
+   * maintenance scripts take effect live and are not overwritten on save().
+   */
+  async syncFromDiskIfChanged(): Promise<boolean> {
+    try {
+      const info = await fs.stat(this.filePath);
+      if (info.mtimeMs <= this.diskMtimeMs) return false;
+      const raw = await fs.readFile(this.filePath, "utf-8");
+      const parsed = JSON.parse(raw) as Partial<NotificationState>;
+      this.diskMtimeMs = info.mtimeMs;
+      let changed = false;
+      const emitted: Array<{
+        sessionId: string;
+        timestamp: string;
+        messageId?: string;
+      }> = [];
+      for (const [sessionId, entry] of Object.entries(parsed.lastSeen ?? {})) {
+        if (!entry?.timestamp) continue;
+        if (
+          this.recordSeenInMemory(sessionId, entry.timestamp, {
+            messageId: entry.messageId,
+            clearNeedsReview: false,
+          })
+        ) {
+          changed = true;
+          emitted.push({
+            sessionId,
+            timestamp: entry.timestamp,
+            messageId: entry.messageId,
+          });
+        }
+      }
+      if (this.eventBus) {
+        for (const item of emitted) {
+          this.eventBus.emit({
+            type: "session-seen",
+            sessionId: item.sessionId,
+            timestamp: item.timestamp,
+            messageId: item.messageId,
+          });
+        }
+      }
+      return changed;
+    } catch {
+      return false;
     }
   }
 
@@ -377,8 +490,13 @@ export class NotificationService {
 
   private async doSave(): Promise<void> {
     try {
+      await this.syncFromDiskIfChanged();
       const content = JSON.stringify(this.state, null, 2);
       await fs.writeFile(this.filePath, content, "utf-8");
+      const info = await fs.stat(this.filePath).catch(() => null);
+      if (info) {
+        this.diskMtimeMs = info.mtimeMs;
+      }
     } catch (error) {
       console.error("[NotificationService] Failed to save state:", error);
       throw error;
