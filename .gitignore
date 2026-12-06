@@ -75,3 +75,6 @@ packages/server/bundled/
 # Reference repos cloned for source reading, e.g. references/opencode/ and references/codex/
 references/
 start.sh
+
+# Local personal FRP portal helper
+air-portal/
