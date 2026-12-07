@@ -98,8 +98,13 @@ import {
 } from "./agy-models.js";
 import { ensureAgySplitProxy, getAgyUpstreamFailure } from "./agy-network.js";
 import {
+  type AgyLanguageServerLaunch,
+  attachAgyClientLanguageServerFromLog,
   claimWarmAgyClient,
+  cleanupAgyLanguageServerLaunch,
   getAgyClientLanguageServer,
+  prepareAgyLanguageServerLaunch,
+  waitForAgyMcpServersReady,
 } from "./agy-prepare.js";
 import {
   buildAgyElicitationContent,
@@ -1215,6 +1220,7 @@ export class AgyProvider implements AgentProvider {
       });
     };
 
+    let pendingColdLaunch: AgyLanguageServerLaunch | null = null;
     try {
       const warmClient = !this.agyPath
         ? await claimWarmAgyClient(options.cwd, signal)
@@ -1225,11 +1231,18 @@ export class AgyProvider implements AgentProvider {
       }
       const connectCold = async (target: ACPClient) => {
         attachCallbacks(target);
-        const env = await agySpawnEnv(agyPath);
+        cleanupAgyLanguageServerLaunch(pendingColdLaunch);
+        pendingColdLaunch = null;
+        const launch = await prepareAgyLanguageServerLaunch("yep-agy-cold-");
+        pendingColdLaunch = launch;
+        const env = {
+          ...(await agySpawnEnv(agyPath)),
+          ANTIGRAVITY_SERVER_CSRF_TOKEN: launch.token,
+        };
         signal.throwIfAborted();
         await target.connect({
           command: agyPath,
-          args: ["acp"],
+          args: ["acp", "--log-file", launch.logPath],
           cwd: options.cwd,
           env,
         });
@@ -1294,6 +1307,15 @@ export class AgyProvider implements AgentProvider {
         unannouncedForkId = forkedSessionId;
         resumeId = forkedSessionId;
       }
+      let mcpReadyChecked = false;
+      const warmServer = warmClient ? getAgyClientLanguageServer(client) : null;
+      if (warmServer && client.isAlive()) {
+        await waitForAgyMcpServersReady(warmServer, {
+          signal,
+          isAlive: () => client.isAlive(),
+        });
+        mcpReadyChecked = true;
+      }
       const start = (target: ACPClient) =>
         resumeId
           ? this.attachSession(target, resumeId, options.cwd)
@@ -1306,10 +1328,16 @@ export class AgyProvider implements AgentProvider {
         if (!warmClient || client.isAlive() || signal.aborted) throw error;
         client.close();
         updateQueue.length = 0;
+        mcpReadyChecked = false;
         client = new ACPClient();
         clientHolder.client = client;
         await connectCold(client);
         sessionId = await start(client);
+      }
+      if (pendingColdLaunch) {
+        const launch = pendingColdLaunch;
+        pendingColdLaunch = null;
+        await attachAgyClientLanguageServerFromLog(client, launch);
       }
       if (resumeId) {
         // Disk history is the transcript source; never re-stream a replay.
@@ -1400,6 +1428,17 @@ export class AgyProvider implements AgentProvider {
           pendingMessage = undefined;
           arrived = undefined;
           if (woke.result.done || signal.aborted) break;
+          if (!mcpReadyChecked) {
+            mcpReadyChecked = true;
+            const coldServer = getAgyClientLanguageServer(client);
+            if (coldServer && client.isAlive()) {
+              await waitForAgyMcpServersReady(coldServer, {
+                signal,
+                isAlive: () => client.isAlive(),
+              });
+            }
+          }
+          if (signal.aborted) break;
           yield* this.sendPrompt(client, sessionId, woke.result.value, state);
           state.promptActive = true;
           try {
@@ -1507,6 +1546,8 @@ export class AgyProvider implements AgentProvider {
             : {}),
       } as SDKMessage;
     } finally {
+      cleanupAgyLanguageServerLaunch(pendingColdLaunch);
+      pendingColdLaunch = null;
       queue.close();
       clientHolder.client.close();
     }

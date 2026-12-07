@@ -24,6 +24,7 @@ import { ACPClient } from "./acp/client.js";
 import { AGY_CLIENT_CAPABILITIES } from "./agy-acp-tools.js";
 import {
   type AgyLanguageServer,
+  callAgyLanguageServer,
   parseAgyLanguageServerHttpPort,
 } from "./agy-fork.js";
 import { agySpawnEnv, findAgyPath } from "./agy.js";
@@ -34,6 +35,9 @@ const WARM_TTL_MS = 5 * 60_000;
 const MAX_WARM_CLIENTS = 1;
 const SWEEP_INTERVAL_MS = 60_000;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 30_000;
+const DEFAULT_MCP_READY_TIMEOUT_MS = 5_000;
+const DEFAULT_MCP_READY_POLL_MS = 150;
+const MCP_READY_CALL_TIMEOUT_MS = 2_000;
 
 let handshakeTimeoutMs = DEFAULT_HANDSHAKE_TIMEOUT_MS;
 let sweepTimer: NodeJS.Timeout | null = null;
@@ -94,6 +98,177 @@ function withDeadline<T>(promise: Promise<T>, what: string): Promise<T> {
   return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
 }
 
+/** Temp log directory + CSRF token used to discover an `agy acp` LS port. */
+export interface AgyLanguageServerLaunch {
+  logDir: string;
+  logPath: string;
+  token: string;
+}
+
+export async function prepareAgyLanguageServerLaunch(
+  prefix = "yep-agy-ls-",
+): Promise<AgyLanguageServerLaunch> {
+  const logDir = await mkdtemp(join(tmpdir(), prefix));
+  return {
+    logDir,
+    logPath: join(logDir, "acp.log"),
+    token: randomBytes(24).toString("hex"),
+  };
+}
+
+export function cleanupAgyLanguageServerLaunch(
+  launch: Pick<AgyLanguageServerLaunch, "logDir"> | null | undefined,
+): void {
+  if (!launch) return;
+  void rm(launch.logDir, { recursive: true, force: true }).catch(
+    () => undefined,
+  );
+}
+
+/**
+ * Parse the embedded Language Server HTTP port from an `agy acp --log-file`
+ * log and attach it to `client` (wrapping `close()` to clean up `logDir`).
+ * Returns `null` and removes `logDir` immediately when no port was logged.
+ */
+export async function attachAgyClientLanguageServerFromLog(
+  client: ACPClient,
+  launch: AgyLanguageServerLaunch,
+): Promise<AgyLanguageServer | null> {
+  const logText = await readFile(launch.logPath, "utf8").catch(() => "");
+  const port = parseAgyLanguageServerHttpPort(logText);
+  if (!port) {
+    cleanupAgyLanguageServerLaunch(launch);
+    return null;
+  }
+  const server: AgyLanguageServer = { port, token: launch.token };
+  clientLanguageServers.set(client, { server, logDir: launch.logDir });
+  const originalClose = client.close.bind(client);
+  client.close = () => {
+    cleanupClientLogDir(client);
+    originalClose();
+  };
+  return server;
+}
+
+function isPendingMcpStatus(status: unknown): boolean {
+  return (
+    status === undefined ||
+    status === null ||
+    status === 0 ||
+    status === 1 ||
+    status === "MCP_SERVER_STATUS_UNSPECIFIED" ||
+    status === "MCP_SERVER_STATUS_PENDING"
+  );
+}
+
+/**
+ * Return the server IDs (or placeholders) still connecting in an `agy`
+ * `LanguageServerService/GetMcpServerStates` response.
+ */
+export function listPendingAgyMcpServers(response: unknown): string[] {
+  if (!response || typeof response !== "object" || Array.isArray(response)) {
+    return [];
+  }
+  const states = (response as { states?: unknown }).states;
+  if (!Array.isArray(states) || states.length === 0) return [];
+  const pending: string[] = [];
+  for (const entry of states) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as {
+      status?: unknown;
+      spec?: { serverId?: unknown; name?: unknown };
+      serverId?: unknown;
+      name?: unknown;
+    };
+    if (!isPendingMcpStatus(record.status)) continue;
+    const id =
+      (typeof record.spec?.serverId === "string" && record.spec.serverId) ||
+      (typeof record.serverId === "string" && record.serverId) ||
+      (typeof record.spec?.name === "string" && record.spec.name) ||
+      (typeof record.name === "string" && record.name) ||
+      "unknown";
+    pending.push(id);
+  }
+  return pending;
+}
+
+/**
+ * Wait briefly for any stdio/HTTP MCP servers that `agy` started
+ * asynchronously to leave `PENDING` before the first session/prompt runs, so
+ * their tools are present in the initial system prompt. Never throws: if the
+ * RPC is unsupported or a server stays pending past the budget, the session
+ * proceeds normally.
+ */
+export async function waitForAgyMcpServersReady(
+  server: AgyLanguageServer,
+  options: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    pollMs?: number;
+    isAlive?: () => boolean;
+    callServer?: typeof callAgyLanguageServer;
+  } = {},
+): Promise<"ready" | "timeout" | "unavailable"> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_MCP_READY_TIMEOUT_MS;
+  const pollMs = options.pollMs ?? DEFAULT_MCP_READY_POLL_MS;
+  const callServer = options.callServer ?? callAgyLanguageServer;
+  const deadline = Date.now() + timeoutMs;
+  let lastPending: string[] = [];
+
+  while (true) {
+    if (options.signal?.aborted || (options.isAlive && !options.isAlive())) {
+      return "unavailable";
+    }
+    const remainingMs = deadline - Date.now();
+    const callTimeoutMs = Math.max(
+      100,
+      Math.min(MCP_READY_CALL_TIMEOUT_MS, Math.max(remainingMs, 100)),
+    );
+    const callSignal = options.signal
+      ? AbortSignal.any([AbortSignal.timeout(callTimeoutMs), options.signal])
+      : AbortSignal.timeout(callTimeoutMs);
+    try {
+      const response = await callServer(
+        server,
+        "GetMcpServerStates",
+        {},
+        callSignal,
+      );
+      lastPending = listPendingAgyMcpServers(response);
+      if (lastPending.length === 0) return "ready";
+    } catch (error) {
+      log.debug(
+        { err: error },
+        "Antigravity GetMcpServerStates check unavailable; continuing without waiting",
+      );
+      return "unavailable";
+    }
+    const sleepMs = Math.min(pollMs, deadline - Date.now());
+    if (sleepMs <= 0) {
+      log.warn(
+        {
+          event: "agy_mcp_ready_timeout",
+          pendingServers: lastPending,
+          timeoutMs,
+        },
+        "Antigravity MCP servers still pending after readiness wait; proceeding",
+      );
+      return "timeout";
+    }
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        options.signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, sleepMs);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+}
+
 export async function connectBootedAgy(
   cwd: string,
   options: { agyPath?: string; client?: ACPClient; signal?: AbortSignal } = {},
@@ -104,14 +279,12 @@ export async function connectBootedAgy(
   }
   options.signal?.throwIfAborted();
   const client = options.client ?? new ACPClient();
-  const logDir = await mkdtemp(join(tmpdir(), "yep-agy-warm-"));
-  const logPath = join(logDir, "acp.log");
-  const token = randomBytes(24).toString("hex");
+  const launch = await prepareAgyLanguageServerLaunch("yep-agy-warm-");
   let expired = false;
   const cancel = () => {
     expired = true;
     client.close();
-    void rm(logDir, { recursive: true, force: true }).catch(() => undefined);
+    cleanupAgyLanguageServerLaunch(launch);
   };
   options.signal?.addEventListener("abort", cancel, { once: true });
   try {
@@ -119,12 +292,12 @@ export async function connectBootedAgy(
       (async () => {
         const env = {
           ...(await agySpawnEnv(agyPath)),
-          ANTIGRAVITY_SERVER_CSRF_TOKEN: token,
+          ANTIGRAVITY_SERVER_CSRF_TOKEN: launch.token,
         };
         if (expired) return;
         await client.connect({
           command: agyPath,
-          args: ["acp", "--log-file", logPath],
+          args: ["acp", "--log-file", launch.logPath],
           cwd,
           env,
         });
@@ -139,19 +312,7 @@ export async function connectBootedAgy(
       "warm boot",
     );
     options.signal?.throwIfAborted();
-    const logText = await readFile(logPath, "utf8").catch(() => "");
-    const port = parseAgyLanguageServerHttpPort(logText);
-    if (port) {
-      clientLanguageServers.set(client, { server: { port, token }, logDir });
-      // Wrap close() so the temp log directory is removed once the session ends.
-      const originalClose = client.close.bind(client);
-      client.close = () => {
-        cleanupClientLogDir(client);
-        originalClose();
-      };
-    } else {
-      void rm(logDir, { recursive: true, force: true }).catch(() => undefined);
-    }
+    await attachAgyClientLanguageServerFromLog(client, launch);
     return client;
   } catch (error) {
     if (!expired) cancel();

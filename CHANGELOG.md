@@ -46,6 +46,7 @@ and this independent release line uses calendar versions in `YYYY.M.N` format.
 - 会话消息底部的时间戳不再只显示「时:分」：当天的消息仍显示 `21:50`，更早的消息带上日期，规则与侧栏会话列表一致（昨天 → `昨天 21:50`，一周内 → `周一 21:50`，今年内 → `5月20日 21:50`，跨年 → `2024-05-20 21:50`）。悬停仍显示完整时间。
 
 ### Fixed
+- 修复 Antigravity（`agy`）首轮提问因异步 MCP server 尚未初始化完成而丢失 MCP 工具（如 `call_mcp_tool`）的竞态：预热与冷启动会话统一通过内嵌 Language Server 的 `GetMcpServerStates` 轮询检查仍处于 `PENDING` 状态的本机 MCP server（单次上限 5 秒，无 MCP 或已就绪时几乎零延迟，接口不支持或超时自动降级放行），避免慢启动 MCP 错过首轮系统提示词注入。
 - 系统性修复 Antigravity（`agy`）与公共会话展示层的消息顺序、工具折叠、后台任务保活、时间戳与终态映射问题：
   - **消除 `UpdatePlan` / `TodoWrite` 幽灵工具组与已结算回合 overlay 工具倒挂**：修复 `SessionDisplayReducer` 将 `UpdatePlan`（`agy` 的 `update_steps`）/ `TodoWrite` / `TodoUpdate` 转为计划通知后未登记已忽略 `toolCallId`、导致紧随的 `tool_result` 在正文与最终总结之间生成孤立 `1 个工具调用`（`"Tool"`）卡片及虚增工具计数的问题；改进 `SessionDisplayService` 的 `dropSettledOverlayTools` 与过期轮询机制，当 `agy` / `pi` / `mcode` 已结算回合落盘末尾已是纯文本最终回复时立即淘汰未匹配 ID 的残留实时工具覆盖层（同时扩展 `agy-store` 多前缀调用 ID 识别与并行批次 `GENERIC` 前瞻交集对齐），防止残留工具倒挂在最终答复下方或阻碍整轮折叠。
   - **补齐后台命令 / 定时器 / 子 Agent 保活追踪与实时工具耗时兜底**：`AgyProvider` 新增对 ACP 已返回 `completed` 但仍在后台异步运行的 `run_command` / `run_workflow`（含 `task id` 与 `IsDaemon`）、`schedule` 定时器、`invoke_subagent` 子代理的保活登记（`hasPendingBackgroundWork`），在收到 `<SYSTEM_MESSAGE>` 唤醒完成或 `manage_task` / `manage_subagents` 终止后自动核销，同时识别回合结束 2 秒宽限窗内的真实 `<SYSTEM_MESSAGE>` 唤醒以免误当尾随残片丢弃；实时工具完成缺少 `rawOutput` 账本时间行（如快速 `read_file`）时用 `openCalls` 起始时间兜底填充 `durationMs`，避免整组退化为「已知耗时」。

@@ -3,8 +3,10 @@ import type { ACPClient } from "../../../src/sdk/providers/acp/client.js";
 import {
   claimWarmAgyClient,
   closeAllAgyWarmClients,
+  listPendingAgyMcpServers,
   resetAgyWarmStateForTests,
   setAgyWarmConnectorForTests,
+  waitForAgyMcpServersReady,
   warmAgyClient,
 } from "../../../src/sdk/providers/agy-prepare.js";
 
@@ -147,5 +149,95 @@ describe("agy warm ACP client pool", () => {
     expect(warmSignal?.aborted).toBe(true);
     expect(await claimPromise).toBeNull();
     await expect(warmPromise).rejects.toThrow("aborted");
+  });
+});
+
+describe("agy MCP readiness guard", () => {
+  const server = { port: 43210, token: "test-token" };
+
+  it("identifies only pending or unspecified MCP servers", () => {
+    expect(listPendingAgyMcpServers({})).toEqual([]);
+    expect(
+      listPendingAgyMcpServers({
+        states: [
+          { spec: { serverId: "lark" }, status: "MCP_SERVER_STATUS_READY" },
+          { spec: { serverId: "broken" }, status: "MCP_SERVER_STATUS_ERROR" },
+          {
+            spec: { serverId: "blocked" },
+            status: "MCP_SERVER_STATUS_DISABLED_BY_ADMIN",
+          },
+        ],
+      }),
+    ).toEqual([]);
+    expect(
+      listPendingAgyMcpServers({
+        states: [
+          { spec: { serverId: "lark" }, status: "MCP_SERVER_STATUS_PENDING" },
+          { spec: { serverId: "other" }, status: "MCP_SERVER_STATUS_READY" },
+        ],
+      }),
+    ).toEqual(["lark"]);
+  });
+
+  it("waits until pending MCP servers transition to ready", async () => {
+    const callServer = vi
+      .fn()
+      .mockResolvedValueOnce({
+        states: [
+          { spec: { serverId: "lark" }, status: "MCP_SERVER_STATUS_PENDING" },
+        ],
+      })
+      .mockResolvedValueOnce({
+        states: [
+          { spec: { serverId: "lark" }, status: "MCP_SERVER_STATUS_READY" },
+        ],
+      });
+
+    const outcome = await waitForAgyMcpServersReady(server, {
+      callServer,
+      timeoutMs: 1_000,
+      pollMs: 10,
+    });
+
+    expect(outcome).toBe("ready");
+    expect(callServer).toHaveBeenCalledTimes(2);
+    expect(callServer).toHaveBeenCalledWith(
+      server,
+      "GetMcpServerStates",
+      {},
+      expect.any(AbortSignal),
+    );
+  });
+
+  it("returns timeout instead of throwing when a server stays pending", async () => {
+    const callServer = vi.fn().mockResolvedValue({
+      states: [
+        { spec: { serverId: "slow" }, status: "MCP_SERVER_STATUS_PENDING" },
+      ],
+    });
+
+    const outcome = await waitForAgyMcpServersReady(server, {
+      callServer,
+      timeoutMs: 40,
+      pollMs: 15,
+    });
+
+    expect(outcome).toBe("timeout");
+    expect(callServer).toHaveBeenCalled();
+  });
+
+  it("degrades to unavailable when GetMcpServerStates is unsupported", async () => {
+    const callServer = vi
+      .fn()
+      .mockRejectedValue(new Error("404 method not found"));
+
+    const outcome = await waitForAgyMcpServersReady(server, {
+      callServer,
+      timeoutMs: 500,
+      pollMs: 10,
+    });
+
+    expect(outcome).toBe("unavailable");
+    expect(callServer).toHaveBeenCalledTimes(1);
   });
 });
