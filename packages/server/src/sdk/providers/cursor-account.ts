@@ -9,6 +9,9 @@ import type { AuthStatus } from "./types.js";
 
 const execFileAsync = promisify(execFile);
 const CACHE_MS = 60_000;
+const AUTH_OK_CACHE_MS = 5 * 60_000;
+const AUTH_UNAVAILABLE_CACHE_MS = 20_000;
+const STATUS_TIMEOUT_MS = 5_000;
 const USAGE_URL = "https://cursor.com/api/usage-summary";
 
 function record(value: unknown): Record<string, unknown> {
@@ -174,7 +177,7 @@ export class CursorAccountService {
         (
           await execFileAsync(path, args, {
             encoding: "utf8",
-            timeout: 8_000,
+            timeout: STATUS_TIMEOUT_MS,
             maxBuffer: 64 * 1024,
           })
         ).stdout,
@@ -186,16 +189,43 @@ export class CursorAccountService {
   ) {}
 
   async getAuthStatus(fresh = false): Promise<CursorAuthStatus> {
-    if (
-      !fresh &&
-      this.authCache &&
-      this.deps.now() - this.authCache.at < CACHE_MS
-    )
-      return this.authCache.value;
+    if (!fresh && this.authCache) {
+      const ttl = this.authCache.value.authenticated
+        ? AUTH_OK_CACHE_MS
+        : AUTH_UNAVAILABLE_CACHE_MS;
+      if (this.deps.now() - this.authCache.at < ttl) {
+        return this.authCache.value;
+      }
+      if (this.authCache.value.authenticated) {
+        // Keep the New Session provider picker responsive instead of blocking
+        // GET /api/providers on `agent status` network latency.
+        void this.refreshAuth().catch(() => undefined);
+        return this.authCache.value;
+      }
+    }
+    const previous = this.authCache?.value;
+    const value = await this.refreshAuth();
+    if (!fresh && value.checkUnavailable && previous?.authenticated) {
+      return previous;
+    }
+    return value;
+  }
+
+  private refreshAuth(): Promise<CursorAuthStatus> {
     if (this.authRequest) return this.authRequest;
     this.authRequest = this.readAuth()
       .then((value) => {
-        this.authCache = { at: this.deps.now(), value };
+        const now = this.deps.now();
+        if (value.checkUnavailable && this.authCache?.value.authenticated) {
+          // A transient `agent status` timeout must not demote a previously
+          // confirmed login; retry in background after the short window.
+          this.authCache = {
+            at: now - AUTH_OK_CACHE_MS + AUTH_UNAVAILABLE_CACHE_MS,
+            value: this.authCache.value,
+          };
+        } else {
+          this.authCache = { at: now, value };
+        }
         return value;
       })
       .finally(() => {
@@ -215,8 +245,8 @@ export class CursorAccountService {
       const user = record(status.userInfo);
       const authenticated = status.isAuthenticated === true;
       if (authenticated && typeof user.email !== "string") {
-        const cached = await this.readMatchingCachedAuth();
-        if (cached) return cached;
+        const cached = await this.readCachedAuth();
+        if (cached?.user) return cached;
       }
       return {
         installed: true,
@@ -236,7 +266,7 @@ export class CursorAccountService {
       };
     } catch {
       return (
-        (await this.readMatchingCachedAuth()) ?? {
+        (await this.readCachedAuth()) ?? {
           installed: true,
           authenticated: false,
           enabled: false,
@@ -246,7 +276,7 @@ export class CursorAccountService {
     }
   }
 
-  private async readMatchingCachedAuth(): Promise<CursorAuthStatus | null> {
+  private async readCachedAuth(): Promise<CursorAuthStatus | null> {
     try {
       const [token, identityValue] = await Promise.all([
         this.deps.readToken(),
@@ -258,29 +288,33 @@ export class CursorAccountService {
           Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8"),
         ),
       );
-      const identity = record(identityValue);
-      // The CLI's numeric userId is unrelated to the token subject. Only use
-      // cached display data belonging to this unexpired login, never another
-      // account's old cli-config.json after a login switch.
       if (
-        identity.authId !== claims.sub ||
-        typeof identity.email !== "string" ||
         typeof claims.exp !== "number" ||
         !Number.isFinite(claims.exp) ||
         claims.exp * 1000 <= this.deps.now()
-      )
+      ) {
         return null;
+      }
+      const identity = record(identityValue);
+      // The CLI's numeric userId is unrelated to the token subject. Only
+      // attach cached display data belonging to this exact login; never borrow
+      // another account's old cli-config.json after a login switch, while
+      // still recognizing the unexpired Keychain JWT as signed in.
+      const matchingUser =
+        identity.authId === claims.sub && typeof identity.email === "string"
+          ? {
+              email: identity.email,
+              name:
+                typeof identity.displayName === "string"
+                  ? identity.displayName
+                  : undefined,
+            }
+          : undefined;
       return {
         installed: true,
         authenticated: true,
         enabled: true,
-        user: {
-          email: identity.email,
-          name:
-            typeof identity.displayName === "string"
-              ? identity.displayName
-              : undefined,
-        },
+        ...(matchingUser ? { user: matchingUser } : {}),
       };
     } catch {
       return null;

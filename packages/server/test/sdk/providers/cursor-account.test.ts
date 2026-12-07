@@ -56,15 +56,15 @@ describe("Cursor account and usage", () => {
     expect(result.error).toBeUndefined();
     expect(JSON.stringify(result)).not.toContain(validToken);
   });
-  it.each(["mismatched", "expired", "missing"])(
-    "does not borrow %s cached identity after a failed status check",
+  it.each(["expired", "missing"])(
+    "does not treat %s cached credentials as signed in after a failed status check",
     async (kind) => {
       const { service, deps } = fixture();
       deps.run.mockRejectedValue(new Error("status timeout"));
       deps.readToken.mockResolvedValue(
         kind === "missing"
           ? null
-          : `header.${Buffer.from(JSON.stringify({ sub: kind === "mismatched" ? "auth0|user_OTHER" : "auth0|user_TEST123", exp: kind === "expired" ? 50 : 1000 })).toString("base64url")}.signature`,
+          : `header.${Buffer.from(JSON.stringify({ sub: "auth0|user_TEST123", exp: 50 })).toString("base64url")}.signature`,
       );
       const result = await service.getAccount();
       expect(result).toMatchObject({
@@ -76,6 +76,62 @@ describe("Cursor account and usage", () => {
       expect(deps.fetch).not.toHaveBeenCalled();
     },
   );
+  it("stays authenticated on an unexpired Keychain JWT without borrowing mismatched cli-config identity", async () => {
+    const { service, deps } = fixture();
+    deps.run.mockRejectedValue(new Error("status timeout"));
+    const otherToken = `header.${Buffer.from(JSON.stringify({ sub: "auth0|user_OTHER", exp: 1000 })).toString("base64url")}.signature`;
+    deps.readToken.mockResolvedValue(otherToken);
+
+    const auth = await service.getAuthStatus();
+    expect(auth).toMatchObject({
+      installed: true,
+      authenticated: true,
+      enabled: true,
+    });
+    expect(auth.user).toBeUndefined();
+
+    const account = await service.getAccount();
+    expect(account).toMatchObject({
+      installed: true,
+      authenticated: true,
+      plan: "ultra",
+    });
+    expect(account.user).toBeUndefined();
+    expect(account.error).toBeUndefined();
+    expect(deps.fetch).toHaveBeenCalledOnce();
+  });
+  it("preserves prior confirmed auth on transient status timeouts and refreshes stale auth in background", async () => {
+    let now = 100_000;
+    const { service, deps } = fixture();
+    deps.now = () => now;
+    deps.readToken.mockResolvedValue(null);
+
+    const initial = await service.getAuthStatus();
+    expect(initial).toMatchObject({
+      installed: true,
+      authenticated: true,
+      enabled: true,
+      user: { email: "test@example.com", name: "Test User" },
+    });
+
+    // Advance past the 5-minute OK cache TTL while `agent status` fails transiently.
+    now += 6 * 60_000;
+    deps.run.mockRejectedValue(new Error("status timeout"));
+    const staleWhileRevalidate = await service.getAuthStatus();
+    expect(staleWhileRevalidate).toEqual(initial);
+
+    // Wait for background refresh to settle, then verify confirmed auth was not demoted.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(await service.getAuthStatus()).toEqual(initial);
+    // An explicit fresh check (e.g. account card refresh) still surfaces status-unavailable.
+    expect(await service.getAuthStatus(true)).toMatchObject({
+      installed: true,
+      authenticated: false,
+      enabled: false,
+      checkUnavailable: true,
+    });
+  });
   it("honors an explicit signed-out status even with cached credentials", async () => {
     const { service, deps } = fixture();
     deps.run.mockResolvedValue(JSON.stringify({ isAuthenticated: false }));

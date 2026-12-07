@@ -46,6 +46,7 @@ and this independent release line uses calendar versions in `YYYY.M.N` format.
 - 会话消息底部的时间戳不再只显示「时:分」：当天的消息仍显示 `21:50`，更早的消息带上日期，规则与侧栏会话列表一致（昨天 → `昨天 21:50`，一周内 → `周一 21:50`，今年内 → `5月20日 21:50`，跨年 → `2024-05-20 21:50`）。悬停仍显示完整时间。
 
 ### Fixed
+- 修复「开始新会话」中 Cursor 提供商选项偶发加载不出来的问题：`CursorAccountService` 将 Keychain 中未过期 JWT 的有效登录判定与 `~/.cursor/cli-config.json` 的展示身份（`authInfo.authId`）解耦，`agent status --format json` 超时（由 8 秒收紧至 5 秒）时若本地存在未过期的合法 Keychain JWT 仍保持 `authenticated: true`（不匹配时不借用旧账号邮箱/昵称），不再误判为未登录并覆写缓存 60 秒；同时将成功认证缓存延长至 5 分钟并启用后台刷新（stale-while-revalidate），瞬时探测失败不再把已确认登录的 Cursor 藏进「显示未安装」。
 - 修复 Antigravity（`agy`）首轮提问因异步 MCP server 尚未初始化完成而丢失 MCP 工具（如 `call_mcp_tool`）的竞态：预热与冷启动会话统一通过内嵌 Language Server 的 `GetMcpServerStates` 轮询检查仍处于 `PENDING` 状态的本机 MCP server（单次上限 5 秒，无 MCP 或已就绪时几乎零延迟，接口不支持或超时自动降级放行），避免慢启动 MCP 错过首轮系统提示词注入。
 - 系统性修复 Antigravity（`agy`）与公共会话展示层的消息顺序、工具折叠、后台任务保活、时间戳与终态映射问题：
   - **消除 `UpdatePlan` / `TodoWrite` 幽灵工具组与已结算回合 overlay 工具倒挂**：修复 `SessionDisplayReducer` 将 `UpdatePlan`（`agy` 的 `update_steps`）/ `TodoWrite` / `TodoUpdate` 转为计划通知后未登记已忽略 `toolCallId`、导致紧随的 `tool_result` 在正文与最终总结之间生成孤立 `1 个工具调用`（`"Tool"`）卡片及虚增工具计数的问题；改进 `SessionDisplayService` 的 `dropSettledOverlayTools` 与过期轮询机制，当 `agy` / `pi` / `mcode` 已结算回合落盘末尾已是纯文本最终回复时立即淘汰未匹配 ID 的残留实时工具覆盖层（同时扩展 `agy-store` 多前缀调用 ID 识别与并行批次 `GENERIC` 前瞻交集对齐），防止残留工具倒挂在最终答复下方或阻碍整轮折叠。
