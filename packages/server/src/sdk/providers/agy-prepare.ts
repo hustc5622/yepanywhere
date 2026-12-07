@@ -125,10 +125,19 @@ export function cleanupAgyLanguageServerLaunch(
   );
 }
 
+function wrapCloseCleanup(client: ACPClient, cleanup: () => void): void {
+  const originalClose = client.close.bind(client);
+  client.close = () => {
+    cleanup();
+    originalClose();
+  };
+}
+
 /**
  * Parse the embedded Language Server HTTP port from an `agy acp --log-file`
  * log and attach it to `client` (wrapping `close()` to clean up `logDir`).
- * Returns `null` and removes `logDir` immediately when no port was logged.
+ * When no port was logged yet, keep `logDir` alive until `client.close()` so a
+ * still-running subprocess writing to `--log-file` never hits `ENOENT`.
  */
 export async function attachAgyClientLanguageServerFromLog(
   client: ACPClient,
@@ -137,16 +146,21 @@ export async function attachAgyClientLanguageServerFromLog(
   const logText = await readFile(launch.logPath, "utf8").catch(() => "");
   const port = parseAgyLanguageServerHttpPort(logText);
   if (!port) {
-    cleanupAgyLanguageServerLaunch(launch);
+    if (client.isAlive()) {
+      let cleaned = false;
+      wrapCloseCleanup(client, () => {
+        if (cleaned) return;
+        cleaned = true;
+        cleanupAgyLanguageServerLaunch(launch);
+      });
+    } else {
+      cleanupAgyLanguageServerLaunch(launch);
+    }
     return null;
   }
   const server: AgyLanguageServer = { port, token: launch.token };
   clientLanguageServers.set(client, { server, logDir: launch.logDir });
-  const originalClose = client.close.bind(client);
-  client.close = () => {
-    cleanupClientLogDir(client);
-    originalClose();
-  };
+  wrapCloseCleanup(client, () => cleanupClientLogDir(client));
   return server;
 }
 
