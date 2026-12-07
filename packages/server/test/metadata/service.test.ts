@@ -888,5 +888,34 @@ describe("SessionMetadataService", () => {
         customTitle: "External Session",
       });
     });
+
+    it("drops a racing watcher syncFromDiskIfChanged when local unstar runs concurrently", async () => {
+      await service.initialize();
+      await service.setStarred("session-a", true);
+
+      const diskState = JSON.parse(
+        await readFile(service.getFilePath(), "utf-8"),
+      );
+      diskState.sessions["session-c"] = { customTitle: "External Session" };
+      await writeFile(
+        service.getFilePath(),
+        JSON.stringify(diskState, null, 2),
+        "utf-8",
+      );
+      const future = new Date(Date.now() + 10_000);
+      await utimes(service.getFilePath(), future, future);
+
+      // Start an unawaited watcher-style sync right before unstarring locally,
+      // mirroring Linux inotify firing concurrently with save().
+      const watcherSync = service.syncFromDiskIfChanged();
+      const localUnstar = service.setStarred("session-a", false);
+      await Promise.all([watcherSync, localUnstar]);
+      await service.flush();
+
+      expect(service.getMetadata("session-a")).toBeUndefined();
+      expect(service.getMetadata("session-c")).toEqual({
+        customTitle: "External Session",
+      });
+    });
   });
 });

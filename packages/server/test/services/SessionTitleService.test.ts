@@ -56,7 +56,9 @@ describe("SessionTitleService", () => {
   });
 
   afterEach(async () => {
-    await rm(testDir, { recursive: true, force: true });
+    metadataService.dispose();
+    await metadataService.flush().catch(() => undefined);
+    await rm(testDir, { recursive: true, force: true, maxRetries: 3 });
   });
 
   it("generates and stores an AI title", async () => {

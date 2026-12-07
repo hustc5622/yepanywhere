@@ -108,6 +108,10 @@ export class SessionMetadataService {
   private watcher: FSWatcher | null = null;
   /** Session IDs modified/cleared in memory since the last completed save. */
   private dirtySessionIds = new Set<string>();
+  /** Session IDs currently being persisted by an active `doSave()`. */
+  private savingDirtySessionIds: ReadonlySet<string> | null = null;
+  /** Monotonic counter bumped on local mutations to drop stale watcher reads. */
+  private stateGeneration = 0;
 
   constructor(options: SessionMetadataServiceOptions = {}) {
     this.dataDir =
@@ -214,10 +218,21 @@ export class SessionMetadataService {
   async syncFromDiskIfChanged(
     excludeSessionIds?: ReadonlySet<string>,
   ): Promise<boolean> {
+    const isWatcherSync = excludeSessionIds === undefined;
+    if (isWatcherSync && this.savePromise) return false;
+    const startGeneration = this.stateGeneration;
     try {
       const info = await fs.stat(this.filePath);
       if (info.mtimeMs <= this.diskMtimeMs) return false;
       const raw = await fs.readFile(this.filePath, "utf-8");
+      if (
+        isWatcherSync &&
+        (this.savePromise || this.stateGeneration !== startGeneration)
+      ) {
+        // A local mutation or save ran while reading the disk snapshot; drop
+        // this stale read so we never resurrect cleared/unstarred fields.
+        return false;
+      }
       const parsed = JSON.parse(raw) as Partial<SessionMetadataState>;
       this.diskMtimeMs = info.mtimeMs;
       let changed = false;
@@ -225,6 +240,7 @@ export class SessionMetadataService {
         if (!patch || typeof patch !== "object") continue;
         if (
           this.dirtySessionIds.has(sessionId) ||
+          this.savingDirtySessionIds?.has(sessionId) ||
           excludeSessionIds?.has(sessionId)
         ) {
           continue;
@@ -796,6 +812,7 @@ export class SessionMetadataService {
       this.state.sessions[resolvedSessionId] = cleaned;
     }
     this.dirtySessionIds.add(resolvedSessionId);
+    this.stateGeneration++;
   }
 
   private resolveSessionId(sessionId: string): string {
@@ -825,6 +842,7 @@ export class SessionMetadataService {
       const { [resolvedSessionId]: _, ...rest } = this.state.sessions;
       this.state.sessions = rest;
       this.dirtySessionIds.add(resolvedSessionId);
+      this.stateGeneration++;
       await this.save();
     }
   }
@@ -840,8 +858,11 @@ export class SessionMetadataService {
     }
 
     this.savePromise = this.doSave();
-    await this.savePromise;
-    this.savePromise = null;
+    try {
+      await this.savePromise;
+    } finally {
+      this.savePromise = null;
+    }
 
     // If another save was requested while we were saving, do it now
     if (this.pendingSave) {
@@ -853,6 +874,7 @@ export class SessionMetadataService {
   private async doSave(): Promise<void> {
     const savingDirty = new Set(this.dirtySessionIds);
     this.dirtySessionIds.clear();
+    this.savingDirtySessionIds = savingDirty;
     const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
     try {
       await this.syncFromDiskIfChanged(savingDirty);
@@ -870,6 +892,21 @@ export class SessionMetadataService {
       await fs.unlink(tmpPath).catch(() => undefined);
       console.error("[SessionMetadataService] Failed to save state:", error);
       throw error;
+    } finally {
+      this.savingDirtySessionIds = null;
+    }
+  }
+
+  /**
+   * Wait for any in-flight or queued saves to reach disk.
+   */
+  async flush(): Promise<void> {
+    while (this.savePromise || this.pendingSave) {
+      if (this.savePromise) {
+        await this.savePromise;
+      } else {
+        await Promise.resolve();
+      }
     }
   }
 
