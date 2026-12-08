@@ -196,8 +196,14 @@ export function useSideConversation(
   );
 
   const close = useCallback(async () => {
-    const current = state.current;
-    if (current) await request({ action: "close", id: current.id });
+    let current = state.current;
+    if (!current || current.status === "closed") {
+      const fetched = await request({ action: "get" });
+      current = fetched?.conversation ?? state.current;
+    }
+    if (current && current.status !== "closed") {
+      await request({ action: "close", id: current.id });
+    }
     createId.current = generateUUID();
     pendingSend.current = undefined;
   }, [request]);

@@ -876,9 +876,9 @@ export class EmbeddedRuntimeController implements RuntimeController {
           data: { message: event.error?.message ?? event.reason },
         };
       case "retry-status":
-        // Transient backoff state, broadcast to clients through the event bus
-        // instead. Journaled records are replayed to late joiners, and a stale
-        // "retrying" replayed after the turn finished would be misleading.
+      case "background-work-change":
+        // Transient live state, broadcast to clients through the event bus /
+        // live subscription instead of the replayable journal.
         return null;
     }
   }

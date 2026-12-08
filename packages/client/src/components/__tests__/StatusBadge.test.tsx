@@ -222,6 +222,74 @@ describe("SessionStatusBadge", () => {
     expect(container.querySelector(".thinking-indicator-pill")).toBeNull();
   });
 
+  it("shows background task count and task summary tooltip when structured details are present", () => {
+    const { container } = renderBadge(
+      <SessionStatusBadge
+        status={{
+          owner: "self",
+          processId: "p1",
+          permissionMode: "default",
+          modeVersion: 0,
+        }}
+        activity="idle"
+        hasPendingBackgroundWork
+        backgroundWork={[
+          {
+            id: "task-1",
+            kind: "command",
+            label: "Run tests",
+            status: "running",
+            wakesSession: true,
+          },
+          {
+            id: "sched-1",
+            kind: "schedule",
+            label: "Check CI status",
+            status: "running",
+            wakesSession: true,
+          },
+        ]}
+      />,
+    );
+    const badge = container.querySelector(".notification-background");
+    expect(badge).not.toBeNull();
+    expect(badge?.textContent).toBe("Background · 2");
+    expect(badge?.getAttribute("title")).toContain("[Command] Run tests");
+    expect(badge?.getAttribute("title")).toContain(
+      "[Schedule] Check CI status",
+    );
+  });
+
+  it("shows a distinct side chat badge when only a side conversation keeps the session alive", () => {
+    const { container } = renderBadge(
+      <SessionStatusBadge
+        status={{
+          owner: "self",
+          processId: "p1",
+          permissionMode: "default",
+          modeVersion: 0,
+        }}
+        activity="idle"
+        hasPendingBackgroundWork
+        backgroundWork={[
+          {
+            id: "side:1",
+            kind: "side_conversation",
+            label: "Explain this diff",
+            status: "idle",
+            wakesSession: false,
+            target: { type: "side_conversation" },
+          },
+        ]}
+      />,
+    );
+    const badge = container.querySelector(".notification-side-conversation");
+    expect(badge).not.toBeNull();
+    expect(badge?.textContent).toBe("Side chat");
+    expect(badge?.getAttribute("title")).toContain("Explain this diff");
+    expect(container.querySelector(".notification-background")).toBeNull();
+  });
+
   it("lets a running turn outrank background work", () => {
     const { container } = renderBadge(
       <SessionStatusBadge

@@ -2845,6 +2845,10 @@ function SessionPageContent({
           displayRevision={displayPage?.revision}
           sessionUpdatesConnected={sessionUpdatesConnected}
           selectedBranchId={selectedBranchId}
+          hasSideConversation={hasSideConversation}
+          openSideConversation={openSideConversation}
+          onCloseSideConversation={side.close}
+          sideConversationBusy={side.busy}
         />
         {isReadOnlySession ? (
           <ReadOnlySessionBar

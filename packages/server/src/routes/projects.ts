@@ -3,6 +3,7 @@ import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
+  type BackgroundWorkItem,
   type PermissionMode,
   type ProjectGitFetchResponse,
   type ProjectGitFetchResult,
@@ -162,6 +163,7 @@ interface OwnedProcessView {
   state: AgentActivity;
   pendingInputType?: PendingInputType;
   hasPendingBackgroundWork?: boolean;
+  backgroundWork?: BackgroundWorkItem[];
   lastTurnOutcome?: ProcessTurnOutcome;
 }
 
@@ -183,6 +185,9 @@ async function loadOwnedProcessViews(
         state: process.state,
         pendingInputType: pendingInputTypeFromRequest(pendingRequest),
         hasPendingBackgroundWork: process.hasPendingBackgroundWork,
+        ...(process.backgroundWork && process.backgroundWork.length > 0
+          ? { backgroundWork: process.backgroundWork }
+          : {}),
         lastTurnOutcome: process.lastTurnOutcome,
       };
     });
@@ -190,6 +195,8 @@ async function loadOwnedProcessViews(
 
   return (deps.supervisor?.getAllProcesses() ?? []).map((process) => {
     const pendingRequest = process.getPendingInputRequest();
+    const backgroundWork =
+      process.state.type === "idle" ? process.backgroundWork : undefined;
     return {
       id: process.id,
       sessionId: process.sessionId,
@@ -201,6 +208,7 @@ async function loadOwnedProcessViews(
       state: process.state.type,
       pendingInputType: pendingInputTypeFromRequest(pendingRequest),
       hasPendingBackgroundWork: process.hasPendingBackgroundWork,
+      ...(backgroundWork?.length ? { backgroundWork } : {}),
       lastTurnOutcome: process.lastTurnOutcome,
     };
   });

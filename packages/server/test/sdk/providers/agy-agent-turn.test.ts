@@ -292,11 +292,20 @@ describe("agy agent-initiated turns", () => {
     );
     // Turn 1 ended and call_bg_imm already emitted status="completed", yet task-21 is still running!
     expect(session?.hasPendingBackgroundWork?.()).toBe(true);
+    expect(session?.getPendingBackgroundWork?.()).toEqual([
+      expect.objectContaining({
+        id: "/tmp/brain/task-21",
+        kind: "command",
+        label: "sleep 2",
+        wakesSession: true,
+      }),
+    ]);
 
     await vi.waitFor(
       () => expect(seen.filter((m) => m.type === "result")).toHaveLength(2),
       { timeout: 15_000 },
     );
     expect(session?.hasPendingBackgroundWork?.()).toBe(false);
+    expect(session?.getPendingBackgroundWork?.()).toEqual([]);
   }, 20_000);
 });

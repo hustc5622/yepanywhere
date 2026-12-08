@@ -32,6 +32,7 @@ import {
   type AgySwarmMemberSummary,
   type AgySwarmOverview,
   type AgySwarmSnapshotResponse,
+  type BackgroundWorkItem,
   type SubagentStatus,
   formatAgyModelLabel,
 } from "@yep-anywhere/shared";
@@ -1102,24 +1103,22 @@ export function readAgySwarmSnapshotSync(
 }
 
 /**
- * Lightweight synchronous check for `AgyProvider.hasPendingBackgroundWork()`.
- *
- * Returns true while any non-killed business worker is actively running (not
- * settled in `waiting`) within `maxAgeMs`, or while a fresh board post is
- * waiting to wake the coordinator.
+ * Lightweight synchronous inspection of active Swarm workers / board wake-ups
+ * for `AgyProvider.getPendingBackgroundWork()`.
  */
-export function hasActiveAgySwarmWorkersSync(
+export function listActiveAgySwarmBackgroundWorkSync(
   sessionId: string | null | undefined,
   dataDir: string = AGY_DATA_DIR,
   maxAgeMs: number = DEFAULT_SWARM_ACTIVE_MAX_AGE_MS,
-): boolean {
-  if (!sessionId) return false;
+): BackgroundWorkItem[] {
+  if (!sessionId) return [];
   const roster = readSwarmRosterSync(sessionId, dataDir);
-  if (!roster) return false;
+  if (!roster) return [];
 
   const now = Date.now();
   let coordinatorReadSeq: number | undefined;
   let coordinatorAlive = false;
+  const items: BackgroundWorkItem[] = [];
 
   for (const [name, member] of Object.entries(roster.members)) {
     const convId = asString(member.conversation_id);
@@ -1150,19 +1149,44 @@ export function hasActiveAgySwarmWorkersSync(
       continue;
     }
 
+    const label = role && role !== name ? `${name} (${role})` : name;
     const transcript = summarizeAgyMemberTranscriptSync(convId, dataDir);
     if (!transcript) {
       // Brand-new worker added within the grace window whose transcript file
       // has not been created on disk yet (even if `wake_mode` starts as `mentions`
       // before its initial brief wakes it).
       if (now - roster.mtimeMs < RECENT_ROSTER_START_GRACE_MS) {
-        return true;
+        items.push({
+          id: `swarm:${convId}`,
+          kind: "swarm",
+          label: label.slice(0, 128),
+          status: "running",
+          wakesSession: true,
+          target: { type: "swarm", tab: "workers", agentId: convId },
+        });
       }
       continue;
     }
 
     if (!transcript.idle && now - transcript.updatedAtMs < maxAgeMs) {
-      return true;
+      const activity = transcript.activity?.replace(/\s+/gu, " ").trim();
+      items.push({
+        id: `swarm:${convId}`,
+        kind: "swarm",
+        label: label.slice(0, 128),
+        ...(activity
+          ? {
+              detail:
+                activity.length > 200
+                  ? `${activity.slice(0, 199).trimEnd()}…`
+                  : activity,
+            }
+          : {}),
+        status: "running",
+        lastActivityAt: new Date(transcript.updatedAtMs).toISOString(),
+        wakesSession: true,
+        target: { type: "swarm", tab: "workers", agentId: convId },
+      });
     }
   }
 
@@ -1173,11 +1197,40 @@ export function hasActiveAgySwarmWorkersSync(
       now - RECENT_BOARD_WAKE_GRACE_MS,
     );
     if (board.headSeq > (coordinatorReadSeq ?? 0)) {
-      return true;
+      items.push({
+        id: "swarm:board-wake",
+        kind: "swarm",
+        label: "Swarm board",
+        detail: `#${board.headSeq}`,
+        status: "running",
+        ...(board.mtimeMs
+          ? { lastActivityAt: new Date(board.mtimeMs).toISOString() }
+          : {}),
+        wakesSession: true,
+        target: { type: "swarm", tab: "board" },
+      });
     }
   }
 
-  return false;
+  return items;
+}
+
+/**
+ * Lightweight synchronous check for `AgyProvider.hasPendingBackgroundWork()`.
+ *
+ * Returns true while any non-killed business worker is actively running (not
+ * settled in `waiting`) within `maxAgeMs`, or while a fresh board post is
+ * waiting to wake the coordinator.
+ */
+export function hasActiveAgySwarmWorkersSync(
+  sessionId: string | null | undefined,
+  dataDir: string = AGY_DATA_DIR,
+  maxAgeMs: number = DEFAULT_SWARM_ACTIVE_MAX_AGE_MS,
+): boolean {
+  return (
+    listActiveAgySwarmBackgroundWorkSync(sessionId, dataDir, maxAgeMs).length >
+    0
+  );
 }
 
 // =============================================================================

@@ -3,6 +3,7 @@ import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import {
   type AgentActivity,
+  type BackgroundWorkItem,
   type InputRequest,
   type ProviderName,
   SESSION_DISPLAY_INITIAL_TURN_LIMIT,
@@ -15,6 +16,7 @@ import {
   SessionQuestionPageSchema,
   type SessionThinkingDetail,
   type SessionToolGroupDetailPage,
+  backgroundWorkSignature,
   isMarkdownFilePath,
   isUrlProjectId,
   normalizeSessionFilePath,
@@ -138,6 +140,8 @@ export interface SessionDisplayRuntimeState {
   processState?: AgentActivity;
   /** The owned idle process still holds provider-side background work. */
   hasPendingBackgroundWork?: boolean;
+  /** Structured details for active background work items, when available. */
+  backgroundWork?: BackgroundWorkItem[];
   /** How the owned process saw its most recent turn end. */
   lastTurnOutcome?: SessionLifecycleTurnOutcome;
   /** Inspecting the live runtime failed; liveness cannot be told. */
@@ -860,6 +864,7 @@ export function createSessionDisplaySource(
       resolved.runtime.owner,
       resolved.runtime.processState,
       resolved.runtime.hasPendingBackgroundWork === true,
+      backgroundWorkSignature(resolved.runtime.backgroundWork),
       resolved.runtime.runtimeUnavailable === true,
     ]);
   };
@@ -878,6 +883,9 @@ export function createSessionDisplaySource(
               runtime.processState ??
               (runtime.toolsMayBeActive ? "in-turn" : "idle"),
             hasPendingBackgroundWork: runtime.hasPendingBackgroundWork,
+            ...(runtime.backgroundWork && runtime.backgroundWork.length > 0
+              ? { backgroundWork: runtime.backgroundWork }
+              : {}),
             lastTurnOutcome: runtime.lastTurnOutcome,
           }
         : null,
@@ -982,6 +990,10 @@ export function createSessionDisplaySource(
                   ? "incomplete"
                   : native.summary.lastTurnStatus,
               ),
+              ...(resolved.runtime.backgroundWork &&
+              resolved.runtime.backgroundWork.length > 0
+                ? { backgroundWork: resolved.runtime.backgroundWork }
+                : {}),
               stamp: sourceStamp,
               ...(native.nextCursor
                 ? { cursor: encode("native", native.nextCursor) }
@@ -1015,6 +1027,10 @@ export function createSessionDisplaySource(
             provider: resolved.source.provider,
             messages: [],
             activity: activity(resolved),
+            ...(resolved.runtime.backgroundWork &&
+            resolved.runtime.backgroundWork.length > 0
+              ? { backgroundWork: resolved.runtime.backgroundWork }
+              : {}),
             stamp: sourceStamp,
           };
         if (!loaded) throw sessionNotFoundError();
@@ -1092,6 +1108,10 @@ export function createSessionDisplaySource(
               }
             : {}),
           activity: activity(resolved, statuses),
+          ...(resolved.runtime.backgroundWork &&
+          resolved.runtime.backgroundWork.length > 0
+            ? { backgroundWork: resolved.runtime.backgroundWork }
+            : {}),
           stamp: sourceStamp,
           ...(typeof next === "string" && next
             ? { cursor: encode("reader", next) }

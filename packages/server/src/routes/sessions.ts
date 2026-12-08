@@ -1039,6 +1039,10 @@ export function createSessionsRoutes(deps: SessionsDeps): Hono {
               processState: process.state,
               hasPendingBackgroundWork:
                 lifecycle.runtime.hasPendingBackgroundWork === true,
+              ...(lifecycle.runtime.backgroundWork &&
+              lifecycle.runtime.backgroundWork.length > 0
+                ? { backgroundWork: lifecycle.runtime.backgroundWork }
+                : {}),
               ...(process.lastTurnOutcome
                 ? { lastTurnOutcome: process.lastTurnOutcome }
                 : {}),

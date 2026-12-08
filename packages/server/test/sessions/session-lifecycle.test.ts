@@ -38,8 +38,20 @@ describe("resolveSessionLifecycle", () => {
   it("reports an idle owner holding background work as background", () => {
     // The screenshot case: agy resolved the prompt while a command keeps
     // running in the background.
+    const backgroundItems = [
+      {
+        id: "task-1",
+        kind: "command" as const,
+        label: "Run tests",
+        status: "running" as const,
+        wakesSession: true,
+      },
+    ];
     const resolved = resolveSessionLifecycle({
-      process: owned("idle", { hasPendingBackgroundWork: true }),
+      process: owned("idle", {
+        hasPendingBackgroundWork: true,
+        backgroundWork: backgroundItems,
+      }),
       persistedLastTurnStatus: "incomplete",
       now: NOW,
     });
@@ -50,6 +62,7 @@ describe("resolveSessionLifecycle", () => {
       activity: "idle",
       isBusy: true,
       hasPendingBackgroundWork: true,
+      backgroundWork: backgroundItems,
       canArchive: false,
       archiveBlockCode: "background_work",
     });

@@ -1,3 +1,7 @@
+import {
+  type BackgroundWorkItem,
+  isSideConversationOnlyBackgroundWork,
+} from "@yep-anywhere/shared";
 import type {
   AgentActivity,
   PendingInputType,
@@ -14,7 +18,11 @@ import type {
  */
 export type SessionStatusBadgeState =
   | { kind: "running" }
-  | { kind: "background" }
+  | {
+      kind: "background";
+      backgroundWork?: BackgroundWorkItem[];
+      sideConversationOnly?: boolean;
+    }
   | {
       kind:
         | "approval"
@@ -39,6 +47,8 @@ export interface SessionStatusBadgeInput {
   interrupted?: boolean;
   /** The owned process is idle but still runs provider background work. */
   hasPendingBackgroundWork?: boolean;
+  /** Structured details for active background work items, when available. */
+  backgroundWork?: BackgroundWorkItem[];
 }
 
 export function resolveSessionStatusBadge({
@@ -49,6 +59,7 @@ export function resolveSessionStatusBadge({
   lastErrorMessage,
   interrupted,
   hasPendingBackgroundWork,
+  backgroundWork,
 }: SessionStatusBadgeInput): SessionStatusBadgeState | null {
   if (pendingInputType || activity === "waiting-input") {
     return {
@@ -67,7 +78,20 @@ export function resolveSessionStatusBadge({
       : { kind: "running" };
   }
   if (activity === "hold") return { kind: "hold" };
-  if (hasPendingBackgroundWork) return { kind: "background" };
+  if (
+    hasPendingBackgroundWork ||
+    (backgroundWork && backgroundWork.length > 0)
+  ) {
+    const items =
+      backgroundWork && backgroundWork.length > 0 ? backgroundWork : undefined;
+    return {
+      kind: "background",
+      ...(items ? { backgroundWork: items } : {}),
+      ...(isSideConversationOnlyBackgroundWork(items)
+        ? { sideConversationOnly: true }
+        : {}),
+    };
+  }
   if (lastTurnStatus === "failed" || lastErrorMessage) {
     return { kind: "failed", detail: lastErrorMessage };
   }

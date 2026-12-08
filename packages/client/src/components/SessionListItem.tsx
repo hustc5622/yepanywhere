@@ -450,6 +450,7 @@ export function SessionListItem({
     lastErrorMessage,
     interrupted,
     hasPendingBackgroundWork: runtime?.hasPendingBackgroundWork,
+    backgroundWork: runtime?.backgroundWork,
   });
   const compactView = useSessionStatusBadgeView(compactState);
   const getCompactActivityIndicator = () => {
@@ -613,6 +614,7 @@ export function SessionListItem({
                     lastErrorMessage={lastErrorMessage}
                     retryStatus={retryStatus}
                     hasPendingBackgroundWork={runtime?.hasPendingBackgroundWork}
+                    backgroundWork={runtime?.backgroundWork}
                   />
                 )}
               </span>

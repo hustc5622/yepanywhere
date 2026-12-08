@@ -73,6 +73,7 @@ function getSessionBadgeState(session: GlobalSessionItem) {
     lastErrorMessage: session.lastErrorMessage,
     interrupted: session.interrupted,
     hasPendingBackgroundWork: session.runtime?.hasPendingBackgroundWork,
+    backgroundWork: session.runtime?.backgroundWork,
   });
 }
 

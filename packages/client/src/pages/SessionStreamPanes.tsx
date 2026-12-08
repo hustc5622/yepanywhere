@@ -8,6 +8,7 @@ import type {
 } from "@yep-anywhere/shared";
 import { type ComponentProps, memo } from "react";
 import { api } from "../api/client";
+import { BackgroundWorkBanner } from "../components/BackgroundWorkBanner";
 import { MessageInput, type UploadProgress } from "../components/MessageInput";
 import { MessageInputToolbar } from "../components/MessageInputToolbar";
 import { MessageList } from "../components/MessageList";
@@ -80,6 +81,10 @@ export const SessionTranscript = memo(function SessionTranscript({
   displayRevision,
   sessionUpdatesConnected,
   selectedBranchId,
+  hasSideConversation,
+  openSideConversation,
+  onCloseSideConversation,
+  sideConversationBusy,
 }: {
   loading: boolean;
   projectId: string;
@@ -124,6 +129,10 @@ export const SessionTranscript = memo(function SessionTranscript({
   displayRevision?: string;
   sessionUpdatesConnected: boolean;
   selectedBranchId?: string | null;
+  hasSideConversation?: boolean;
+  openSideConversation?: () => void;
+  onCloseSideConversation?: () => void | Promise<void>;
+  sideConversationBusy?: boolean;
 }) {
   const { t } = useI18n();
   return (
@@ -180,14 +189,25 @@ export const SessionTranscript = memo(function SessionTranscript({
                 onTargetFocused={onTargetFocused}
                 transcriptKey={transcriptKey}
               />
-              {displayActivity && (
-                <div className="display-tool-group-state" role="status">
-                  {!sessionUpdatesConnected
-                    ? t("sessionDisplaySyncing")
-                    : displayActivity.state === "finishing"
-                      ? t("sessionDisplayFinishing")
-                      : displayActivity.state === "background"
-                        ? t("sessionDisplayBackground")
+              {displayActivity &&
+                (sessionUpdatesConnected &&
+                displayActivity.state === "background" ? (
+                  <BackgroundWorkBanner
+                    items={displayActivity.backgroundWork}
+                    onOpenSideConversation={
+                      hasSideConversation ? openSideConversation : undefined
+                    }
+                    onCloseSideConversation={
+                      hasSideConversation ? onCloseSideConversation : undefined
+                    }
+                    sideConversationBusy={sideConversationBusy}
+                  />
+                ) : (
+                  <div className="display-tool-group-state" role="status">
+                    {!sessionUpdatesConnected
+                      ? t("sessionDisplaySyncing")
+                      : displayActivity.state === "finishing"
+                        ? t("sessionDisplayFinishing")
                         : displayActivity.state === "interrupted"
                           ? t("sessionDisplayInterrupted")
                           : displayActivity.state === "incomplete"
@@ -198,8 +218,8 @@ export const SessionTranscript = memo(function SessionTranscript({
                                   displayActivity.runningCount > 0
                                 ? t("sessionDisplayUnknown")
                                 : null}
-                </div>
-              )}
+                  </div>
+                ))}
               {displayActivity && displayActivity.tools.length > 0 && (
                 <div className="display-current-activity">
                   <div className="display-tool-group-state">

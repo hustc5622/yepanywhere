@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type {
+  BackgroundWorkItem,
   ContextUsage,
   SessionDisplayActivity,
   SessionDisplayCurrent,
@@ -65,6 +66,7 @@ export interface DisplaySourcePage {
   /** Native Codex turns covering [from, before); newer live turns may lag history. */
   codexTurnWindow?: { turnIds: string[]; from: number; before: number };
   activity: SessionDisplayActivity["state"];
+  backgroundWork?: BackgroundWorkItem[];
   cursor?: string;
   stamp: string;
 }
@@ -2186,7 +2188,7 @@ export class SessionDisplayService {
       for (const message of entry.bootstrapReplay.values())
         model.message(message, true);
     entry.bootstrapReplay.clear();
-    model.setRuntime(page.activity);
+    model.setRuntime(page.activity, page.backgroundWork);
     if (page.provider === "agy")
       model.adoptLiveToolStarts(liveToolStarts(entry.overlay.values()));
     for (const message of entry.overlay.values()) {

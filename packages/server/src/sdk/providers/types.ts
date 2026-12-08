@@ -1,5 +1,6 @@
 // Provider abstraction types for multi-provider support
 import type {
+  BackgroundWorkItem,
   CodexMcpMode,
   CodexServiceTier,
   ContextStatusSdkPayload,
@@ -143,6 +144,10 @@ export interface AgentSession {
    * stopping it would kill that work and the turn it would start.
    */
   hasPendingBackgroundWork?: () => boolean;
+  /** Structured details for active background work items, when available. */
+  getPendingBackgroundWork?: () => BackgroundWorkItem[];
+  /** Optional listener invoked when background work changes while idle. */
+  onBackgroundWorkChange?: (listener: () => void) => () => void;
   /** OS PID of the spawned agent child process (undefined if not available) */
   pid?: number | (() => number | undefined);
   /** Session ID if available immediately (some providers provide later via messages) */

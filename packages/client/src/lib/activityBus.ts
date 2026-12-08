@@ -1,5 +1,6 @@
 import type {
   AgentActivity,
+  BackgroundWorkItem,
   ContextCompactEvent,
   ContextCumulativeUsage,
   ContextUsage,
@@ -89,6 +90,8 @@ export interface ProcessStateEvent {
   retryStatus?: SessionRetryStatus;
   /** Idle, but provider background work will start a turn on its own. */
   hasPendingBackgroundWork?: boolean;
+  /** Structured details for active background work items, when available. */
+  backgroundWork?: BackgroundWorkItem[];
   timestamp: string;
 }
 

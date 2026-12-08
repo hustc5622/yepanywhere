@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { DEFAULT_PERMISSION_MODE } from "@yep-anywhere/shared";
 import type {
+  BackgroundWorkItem,
   ContextStatusSdkPayload,
   EffortLevel,
   ModelInfo,
@@ -158,6 +159,10 @@ export interface ProcessConstructorOptions extends ProcessOptions {
   isProcessAlive?: () => boolean;
   /** Background work that will wake the agent later (see AgentSession). */
   hasPendingBackgroundWork?: () => boolean;
+  /** Structured details for active background work items (see AgentSession). */
+  getPendingBackgroundWork?: () => BackgroundWorkItem[];
+  /** Optional listener invoked when background work changes while idle. */
+  onBackgroundWorkChange?: (listener: () => void) => () => void;
   /** Function to change max thinking tokens at runtime (SDK 0.2.7+) */
   setMaxThinkingTokensFn?: (tokens: number | null) => Promise<void>;
   /** Function to interrupt current turn gracefully (SDK 0.2.7+) */
@@ -343,6 +348,8 @@ export class Process {
   /** Check if underlying CLI process is still alive (undefined = not available, fall back to time heuristic) */
   private _isProcessAlive: (() => boolean) | null;
   private _hasPendingBackgroundWork: (() => boolean) | null;
+  private _getPendingBackgroundWork: (() => BackgroundWorkItem[]) | null;
+  private _unsubscribeBackgroundWorkChange: (() => void) | null = null;
   private _lastTurnOutcome: ProcessTurnOutcome | undefined;
 
   /** OS PID of the spawned agent child process (supports deferred resolution) */
@@ -417,6 +424,16 @@ export class Process {
     this.initializationResultFn = options.initializationResultFn ?? null;
     this._isProcessAlive = options.isProcessAlive ?? null;
     this._hasPendingBackgroundWork = options.hasPendingBackgroundWork ?? null;
+    this._getPendingBackgroundWork = options.getPendingBackgroundWork ?? null;
+    if (options.onBackgroundWorkChange) {
+      this._unsubscribeBackgroundWorkChange = options.onBackgroundWorkChange(
+        () => {
+          if (this._state.type === "idle") {
+            this.emit({ type: "background-work-change" });
+          }
+        },
+      );
+    }
     this._lastMessageTime = new Date();
 
     // Exit promise resolves when the CLI process fully terminates
@@ -449,6 +466,10 @@ export class Process {
     if (this.bucketSwapTimer) {
       clearInterval(this.bucketSwapTimer);
       this.bucketSwapTimer = null;
+    }
+    if (this._unsubscribeBackgroundWorkChange) {
+      this._unsubscribeBackgroundWorkChange();
+      this._unsubscribeBackgroundWorkChange = null;
     }
   }
 
@@ -534,9 +555,17 @@ export class Process {
     return this._isProcessAlive?.();
   }
 
+  /** Structured details for the agent's active background work items. */
+  get backgroundWork(): BackgroundWorkItem[] {
+    return this._getPendingBackgroundWork?.() ?? [];
+  }
+
   /** The agent has background work that will start a turn on its own. */
   get hasPendingBackgroundWork(): boolean {
-    return this._hasPendingBackgroundWork?.() === true;
+    if (this._hasPendingBackgroundWork) {
+      return this._hasPendingBackgroundWork() === true;
+    }
+    return this.backgroundWork.length > 0;
   }
 
   /**
@@ -1240,7 +1269,13 @@ export class Process {
     // Add idleSince if idle
     if (this._state.type === "idle") {
       info.idleSince = this._state.since.toISOString();
-      if (this.hasPendingBackgroundWork) info.hasPendingBackgroundWork = true;
+      const work = this.backgroundWork;
+      if (work.length > 0) {
+        info.hasPendingBackgroundWork = true;
+        info.backgroundWork = work;
+      } else if (this.hasPendingBackgroundWork) {
+        info.hasPendingBackgroundWork = true;
+      }
     }
     if (this._lastTurnOutcome) info.lastTurnOutcome = this._lastTurnOutcome;
 

@@ -705,6 +705,18 @@ export {
 } from "./compression.js";
 
 export {
+  BackgroundWorkKindSchema,
+  BackgroundWorkTargetSchema,
+  BackgroundWorkItemSchema,
+  isSideConversationOnlyBackgroundWork,
+  backgroundWorkSignature,
+} from "./background-work.js";
+export type {
+  BackgroundWorkKind,
+  BackgroundWorkTarget,
+  BackgroundWorkItem,
+} from "./background-work.js";
+export {
   SessionDisplayToolStepSchema,
   SessionDisplaySnapshotSchema,
   SessionDisplayPatchSchema,

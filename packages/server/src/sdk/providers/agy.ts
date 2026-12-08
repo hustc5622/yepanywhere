@@ -36,7 +36,7 @@ import type {
   SessionNotification,
   SessionUpdate,
 } from "@agentclientprotocol/sdk";
-import type { ModelInfo } from "@yep-anywhere/shared";
+import type { BackgroundWorkItem, ModelInfo } from "@yep-anywhere/shared";
 import { AcpCommandTracker } from "../../agent-commands/acp-commands.js";
 import { readAgentCommandCache } from "../../agent-commands/command-cache.js";
 import { getLogger } from "../../logging/logger.js";
@@ -47,7 +47,7 @@ import {
   readAgyTranscriptTail,
   resolveAgyDataDir,
 } from "../../sessions/agy-store.js";
-import { hasActiveAgySwarmWorkersSync } from "../../sessions/agy-swarm.js";
+import { listActiveAgySwarmBackgroundWorkSync } from "../../sessions/agy-swarm.js";
 import {
   canonicalizeAgyToolName,
   normalizeAgyToolArguments,
@@ -441,9 +441,209 @@ interface PromptTracker {
 
 interface AgyBackgroundUnit {
   startedAt: number;
-  kind: "task" | "schedule" | "subagent";
+  kind: "command" | "workflow" | "schedule" | "subagent";
+  label: string;
+  detail?: string;
+  nextRunAt?: string;
   recurring?: boolean;
+  wakesSession?: boolean;
   syntheticId?: boolean;
+  agentId?: string;
+}
+
+const AGY_BACKGROUND_WORK_MAX_ITEMS = 20;
+
+function compactBackgroundText(
+  value: unknown,
+  maxLen: number,
+): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const singleLine = value.replace(/\s+/gu, " ").trim();
+  if (!singleLine) return undefined;
+  return singleLine.length > maxLen
+    ? `${singleLine.slice(0, maxLen - 1).trimEnd()}…`
+    : singleLine;
+}
+
+function joinBackgroundDetails(
+  parts: readonly (string | undefined)[],
+  maxLen = 240,
+): string | undefined {
+  const unique: string[] = [];
+  for (const part of parts) {
+    const trimmed = part?.trim();
+    if (!trimmed || unique.includes(trimmed)) continue;
+    unique.push(trimmed);
+  }
+  if (unique.length === 0) return undefined;
+  const joined = unique.join(" · ");
+  return joined.length > maxLen
+    ? `${joined.slice(0, maxLen - 1).trimEnd()}…`
+    : joined;
+}
+
+function describeAgyBackgroundCall(
+  id: string,
+  nativeName: string,
+  input: Record<string, unknown>,
+  startedAt: number,
+  explicitId?: string,
+): BackgroundWorkItem {
+  const startedAtIso = new Date(startedAt).toISOString();
+  if (nativeName === "run_command") {
+    const summary = compactBackgroundText(
+      input.toolSummary ?? input.summary,
+      80,
+    );
+    const commandShort = compactBackgroundText(
+      input.CommandLine ?? input.command,
+      80,
+    );
+    const commandFull = compactBackgroundText(
+      input.CommandLine ?? input.command,
+      200,
+    );
+    const isDaemon = input.IsDaemon === true;
+    const label = summary || commandShort || "run_command";
+    const detail = joinBackgroundDetails([
+      commandFull && commandFull !== label ? commandFull : undefined,
+      explicitId ? `#${explicitId}` : undefined,
+    ]);
+    return {
+      id,
+      kind: "command",
+      label,
+      ...(detail ? { detail } : {}),
+      status: "running",
+      startedAt: startedAtIso,
+      ...(isDaemon ? { recurring: true } : {}),
+      wakesSession: !isDaemon,
+    };
+  }
+
+  if (nativeName === "run_workflow") {
+    const description = compactBackgroundText(input.Description, 80);
+    const scriptPath = compactBackgroundText(input.ScriptPath, 160);
+    const scriptName =
+      typeof input.ScriptPath === "string" && input.ScriptPath.trim()
+        ? basename(input.ScriptPath.trim())
+        : undefined;
+    const label = description || scriptName || "run_workflow";
+    const detail = joinBackgroundDetails([
+      scriptPath && scriptPath !== label ? scriptPath : undefined,
+      explicitId ? `#${explicitId}` : undefined,
+    ]);
+    return {
+      id,
+      kind: "workflow",
+      label,
+      ...(detail ? { detail } : {}),
+      status: "running",
+      startedAt: startedAtIso,
+      wakesSession: true,
+    };
+  }
+
+  if (nativeName === "schedule") {
+    const cron = compactBackgroundText(input.CronExpression, 64);
+    const durationSec =
+      typeof input.DurationSeconds === "number" &&
+      Number.isFinite(input.DurationSeconds) &&
+      input.DurationSeconds > 0
+        ? Math.round(input.DurationSeconds)
+        : undefined;
+    const maxIterations =
+      typeof input.MaxIterations === "number" &&
+      Number.isFinite(input.MaxIterations) &&
+      input.MaxIterations > 0
+        ? Math.round(input.MaxIterations)
+        : undefined;
+    const promptShort = compactBackgroundText(input.Prompt, 80);
+    const promptFull = compactBackgroundText(input.Prompt, 200);
+    const recurring = Boolean(cron) && input.MaxIterations !== 1;
+    const label =
+      promptShort ||
+      (cron
+        ? `cron ${cron}`
+        : durationSec
+          ? `${durationSec}s timer`
+          : "schedule");
+    const scheduleSpec = cron
+      ? `cron ${cron}${maxIterations ? ` (max ${maxIterations})` : ""}`
+      : durationSec
+        ? `${durationSec}s`
+        : undefined;
+    const detail = joinBackgroundDetails([
+      scheduleSpec,
+      promptFull && promptFull !== label ? promptFull : undefined,
+      explicitId ? `#${explicitId}` : undefined,
+    ]);
+    const nextRunAt =
+      !cron && durationSec
+        ? new Date(startedAt + durationSec * 1000).toISOString()
+        : undefined;
+    return {
+      id,
+      kind: "schedule",
+      label,
+      ...(detail ? { detail } : {}),
+      status: "running",
+      startedAt: startedAtIso,
+      ...(nextRunAt ? { nextRunAt } : {}),
+      ...(recurring ? { recurring: true } : {}),
+      wakesSession: true,
+    };
+  }
+
+  if (nativeName === "invoke_subagent") {
+    const role = compactBackgroundText(input.Role, 80);
+    const typeName = compactBackgroundText(input.TypeName, 40);
+    const prompt = compactBackgroundText(input.Prompt, 200);
+    const label = role || typeName || "subagent";
+    const detail = joinBackgroundDetails([
+      typeName && typeName !== label ? typeName : undefined,
+      prompt && prompt !== label ? prompt : undefined,
+    ]);
+    const agentId =
+      explicitId && AGY_UUID_RE.test(explicitId) ? explicitId : undefined;
+    return {
+      id,
+      kind: "subagent",
+      label,
+      ...(detail ? { detail } : {}),
+      status: "running",
+      startedAt: startedAtIso,
+      wakesSession: true,
+      ...(agentId ? { target: { type: "subagent", agentId } } : {}),
+    };
+  }
+
+  if (nativeName === "swarm") {
+    const action = compactBackgroundText(input.action, 32);
+    const name = compactBackgroundText(input.name, 48);
+    const brief = compactBackgroundText(input.brief, 180);
+    const label = ["swarm", action, name].filter(Boolean).join(" ") || "swarm";
+    return {
+      id,
+      kind: "swarm",
+      label,
+      ...(brief ? { detail: brief } : {}),
+      status: "running",
+      startedAt: startedAtIso,
+      wakesSession: true,
+      target: { type: "swarm", tab: "workers" },
+    };
+  }
+
+  const label = compactBackgroundText(nativeName, 64) || "tool";
+  return {
+    id,
+    kind: "tool",
+    label,
+    status: "running",
+    startedAt: startedAtIso,
+    wakesSession: true,
+  };
 }
 
 const AGY_BG_TASK_OUTPUT_RE =
@@ -498,10 +698,22 @@ function recordAgyBackgroundUnitOnCompletion(
     const isDaemon = input.IsDaemon === true;
     if (bgMatch || isDaemon) {
       const explicitId = bgMatch?.[1]?.trim();
-      register(explicitId || `task:${toolCallId}`, {
-        startedAt: Date.now(),
-        kind: "task",
-        recurring: isDaemon,
+      const startedAt = Date.now();
+      const key = explicitId || `task:${toolCallId}`;
+      const described = describeAgyBackgroundCall(
+        key,
+        nativeName,
+        input,
+        startedAt,
+        explicitId,
+      );
+      register(key, {
+        startedAt,
+        kind: nativeName === "run_workflow" ? "workflow" : "command",
+        label: described.label,
+        ...(described.detail ? { detail: described.detail } : {}),
+        recurring: described.recurring,
+        wakesSession: described.wakesSession,
         syntheticId: !explicitId,
       });
     }
@@ -509,17 +721,27 @@ function recordAgyBackgroundUnitOnCompletion(
   }
 
   if (nativeName === "schedule") {
-    const cron =
-      typeof input.CronExpression === "string" &&
-      input.CronExpression.trim().length > 0;
     const explicitId =
       (typeof rawOut?.taskId === "string" && rawOut.taskId.trim()) ||
       (typeof rawOut?.id === "string" && rawOut.id.trim()) ||
       AGY_TASK_ID_FIELD_RE.exec(resultText)?.[1]?.trim();
-    register(explicitId || `schedule:${toolCallId}`, {
-      startedAt: Date.now(),
+    const startedAt = Date.now();
+    const key = explicitId || `schedule:${toolCallId}`;
+    const described = describeAgyBackgroundCall(
+      key,
+      nativeName,
+      input,
+      startedAt,
+      explicitId,
+    );
+    register(key, {
+      startedAt,
       kind: "schedule",
-      recurring: cron && input.MaxIterations !== 1,
+      label: described.label,
+      ...(described.detail ? { detail: described.detail } : {}),
+      ...(described.nextRunAt ? { nextRunAt: described.nextRunAt } : {}),
+      recurring: described.recurring,
+      wakesSession: described.wakesSession,
       syntheticId: !explicitId,
     });
     return;
@@ -530,9 +752,24 @@ function recordAgyBackgroundUnitOnCompletion(
       (typeof rawOut?.conversationId === "string" &&
         rawOut.conversationId.trim()) ||
       AGY_UUID_RE.exec(resultText)?.[0];
-    register(explicitId || `subagent:${toolCallId}`, {
-      startedAt: Date.now(),
+    const startedAt = Date.now();
+    const key = explicitId || `subagent:${toolCallId}`;
+    const described = describeAgyBackgroundCall(
+      key,
+      nativeName,
+      input,
+      startedAt,
+      explicitId,
+    );
+    register(key, {
+      startedAt,
       kind: "subagent",
+      label: described.label,
+      ...(described.detail ? { detail: described.detail } : {}),
+      wakesSession: described.wakesSession,
+      ...(explicitId && AGY_UUID_RE.test(explicitId)
+        ? { agentId: explicitId }
+        : {}),
       syntheticId: !explicitId,
     });
     return;
@@ -990,6 +1227,16 @@ export class AgyProvider implements AgentProvider {
     if (options.initialMessage) queue.push(options.initialMessage);
 
     const clientHolder: { client: ACPClient } = { client: new ACPClient() };
+    const backgroundListeners = new Set<() => void>();
+    const notifyBackgroundChange = () => {
+      for (const listener of backgroundListeners) {
+        try {
+          listener();
+        } catch {
+          // Ignore listener errors to avoid disrupting provider state.
+        }
+      }
+    };
     const commands = new AcpCommandTracker("agy", options.cwd);
     // Side conversations run in an `agy acp` of their own (see
     // side-conversations/agy.ts); this process is only read for the model.
@@ -997,6 +1244,7 @@ export class AgyProvider implements AgentProvider {
       ready: () => Boolean(state.sessionId && clientHolder.client.isAlive()),
       parentId: () => state.sessionId ?? "",
       supportsImages: true,
+      onStateChange: notifyBackgroundChange,
       create: async (context, emit) => {
         const agyPath = await this.findAgyPath();
         const parentSessionId = state.sessionId;
@@ -1045,6 +1293,62 @@ export class AgyProvider implements AgentProvider {
       return state.sessionId;
     };
 
+    const getPendingBackgroundWork = (): BackgroundWorkItem[] => {
+      if (!clientHolder.client.isAlive()) return [];
+      const cutoff = Date.now() - AGY_BACKGROUND_WORK_MAX_AGE_MS;
+      const items: BackgroundWorkItem[] = [];
+
+      for (const [callId, startedAt] of state.openCalls) {
+        if (startedAt < cutoff) continue;
+        const seenEntry = state.toolSeen.get(callId);
+        const nativeName =
+          state.toolNames.get(callId) ?? seenEntry?.name ?? "tool";
+        const input = parseSeenInput(seenEntry?.input);
+        items.push(
+          describeAgyBackgroundCall(
+            `call:${callId}`,
+            nativeName,
+            input,
+            startedAt,
+          ),
+        );
+      }
+
+      for (const [key, unit] of state.backgroundUnits) {
+        if (unit.startedAt < cutoff) continue;
+        items.push({
+          id: key,
+          kind: unit.kind,
+          label: unit.label,
+          ...(unit.detail ? { detail: unit.detail } : {}),
+          status: "running",
+          startedAt: new Date(unit.startedAt).toISOString(),
+          ...(unit.nextRunAt ? { nextRunAt: unit.nextRunAt } : {}),
+          ...(unit.recurring ? { recurring: true } : {}),
+          ...(unit.wakesSession !== undefined
+            ? { wakesSession: unit.wakesSession }
+            : {}),
+          ...(unit.agentId
+            ? { target: { type: "subagent", agentId: unit.agentId } }
+            : {}),
+        });
+      }
+
+      if (state.sessionId) {
+        items.push(
+          ...listActiveAgySwarmBackgroundWorkSync(
+            state.sessionId,
+            this.dataDir ?? resolveAgyDataDir(),
+          ),
+        );
+      }
+
+      const sideItem = sideConversations.getBackgroundWorkItem();
+      if (sideItem) items.push(sideItem);
+
+      return items.slice(0, AGY_BACKGROUND_WORK_MAX_ITEMS);
+    };
+
     return {
       iterator,
       queue,
@@ -1063,25 +1367,13 @@ export class AgyProvider implements AgentProvider {
       isProcessAlive: () => clientHolder.client.isAlive(),
       // A background command or timer still running will wake agy, which
       // then works without a prompt. Stopping the idle process kills it.
-      hasPendingBackgroundWork: () => {
-        if (!clientHolder.client.isAlive()) return false;
-        const cutoff = Date.now() - AGY_BACKGROUND_WORK_MAX_AGE_MS;
-        for (const startedAt of state.openCalls.values())
-          if (startedAt >= cutoff) return true;
-        for (const unit of state.backgroundUnits.values())
-          if (unit.startedAt >= cutoff) return true;
-        if (
-          state.sessionId &&
-          hasActiveAgySwarmWorkersSync(
-            state.sessionId,
-            this.dataDir ?? resolveAgyDataDir(),
-          )
-        ) {
-          return true;
-        }
-        // A side conversation is a process of its own; reclaiming this one
-        // would throw away the context it is still asking about.
-        return sideConversations.isOpen;
+      hasPendingBackgroundWork: () => getPendingBackgroundWork().length > 0,
+      getPendingBackgroundWork,
+      onBackgroundWorkChange: (listener: () => void) => {
+        backgroundListeners.add(listener);
+        return () => {
+          backgroundListeners.delete(listener);
+        };
       },
       get pid() {
         return clientHolder.client.pid;

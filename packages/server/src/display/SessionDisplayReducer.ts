@@ -1,4 +1,7 @@
-import type { CodexAsyncMessage } from "@yep-anywhere/shared";
+import type {
+  BackgroundWorkItem,
+  CodexAsyncMessage,
+} from "@yep-anywhere/shared";
 import {
   SESSION_DISPLAY_LIVE_STEP_LIMIT,
   SESSION_DISPLAY_PROCESS_MAX_MESSAGE_IDS,
@@ -353,6 +356,7 @@ export class SessionDisplayReducer {
   /** Known completion time per provider run, bounding a fold's duration. */
   private runEndedAt = new Map<string, string>();
   private runtime: SessionDisplayActivity["state"] = "unknown";
+  private backgroundWork: BackgroundWorkItem[] | undefined;
   private compactionRun: string | undefined;
   private seq = 0;
 
@@ -671,10 +675,17 @@ export class SessionDisplayReducer {
     return lastText ?? firstTool ?? this.cursorTurnEnd(section);
   }
 
-  setRuntime(state: SessionDisplayActivity["state"]): void {
+  setRuntime(
+    state: SessionDisplayActivity["state"],
+    backgroundWork?: BackgroundWorkItem[],
+  ): void {
     if (state !== "running" && state !== "unknown") this.stopStreaming();
     if (["completed", "interrupted", "failed", "incomplete"].includes(state))
       this.compactionRun = undefined;
+    this.backgroundWork =
+      state === "background" && backgroundWork && backgroundWork.length > 0
+        ? backgroundWork
+        : undefined;
     // Nothing runs an incomplete session any more: a call without a result
     // will never get one, so stop showing it as running. `background` keeps
     // its tools running, and `unknown` cannot tell either way.
@@ -2116,6 +2127,11 @@ export class SessionDisplayReducer {
           .map((t) => ({ ...t.step, preview: "" })),
         runningCount: running.length,
         ...(this.compactionRun ? { isCompacting: true } : {}),
+        ...(this.runtime === "background" &&
+        this.backgroundWork &&
+        this.backgroundWork.length > 0
+          ? { backgroundWork: this.backgroundWork }
+          : {}),
       },
       ...(olderCursor ? { olderCursor } : {}),
     };

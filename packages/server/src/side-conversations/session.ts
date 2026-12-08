@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
-import type {
-  SideConversationBlock,
-  SideConversationMessage,
-  SideConversationRequest,
-  SideConversationResponse,
-  SideConversationSnapshot,
+import {
+  type BackgroundWorkItem,
+  type SideConversationBlock,
+  type SideConversationMessage,
+  type SideConversationRequest,
+  type SideConversationResponse,
+  type SideConversationSnapshot,
+  backgroundWorkSignature,
 } from "@yep-anywhere/shared";
 import { renderSafeMarkdown } from "../augments/safe-markdown.js";
 import { type SideImage, resolveSideImages } from "./attachments.js";
@@ -232,6 +234,8 @@ export class SideConversationSession implements SideConversationControl {
       supportsImages?: boolean;
       /** Test seam for upload validation. */
       resolveImages?: typeof resolveSideImages;
+      /** Optional callback fired when the side conversation's background summary changes. */
+      onStateChange?: () => void;
       create(
         context: "snapshot" | "empty",
         emit: (event: SideEvent) => void,
@@ -239,12 +243,65 @@ export class SideConversationSession implements SideConversationControl {
     },
   ) {}
 
+  private lastBackgroundSignature = "";
+
   get isOpen(): boolean {
     return Boolean(this.snapshot && this.snapshot.status !== "closed");
   }
 
+  getBackgroundWorkItem(): BackgroundWorkItem | null {
+    const state = this.snapshot;
+    if (!state || state.status === "closed") return null;
+    const running =
+      state.status === "running" ||
+      state.status === "stopping" ||
+      state.status === "creating";
+    let lastQuestion = "";
+    for (let index = state.messages.length - 1; index >= 0; index -= 1) {
+      const msg = state.messages[index];
+      if (msg?.role === "user" && msg.text.trim()) {
+        lastQuestion = msg.text.replace(/\s+/gu, " ").trim();
+        break;
+      }
+    }
+    const label =
+      lastQuestion.length > 80
+        ? `${lastQuestion.slice(0, 79).trimEnd()}…`
+        : lastQuestion || "Side conversation";
+    const activity = state.activity?.replace(/\s+/gu, " ").trim();
+    const detail =
+      running && activity
+        ? activity.length > 200
+          ? `${activity.slice(0, 199).trimEnd()}…`
+          : activity
+        : lastQuestion.length > 80
+          ? lastQuestion.length > 240
+            ? `${lastQuestion.slice(0, 239).trimEnd()}…`
+            : lastQuestion
+          : undefined;
+    return {
+      id: `side:${state.id}`,
+      kind: "side_conversation",
+      label,
+      ...(detail ? { detail } : {}),
+      status: running ? "running" : "idle",
+      startedAt: state.capturedAt,
+      wakesSession: false,
+      target: { type: "side_conversation" },
+    };
+  }
+
+  private notifyStateChange(): void {
+    const item = this.getBackgroundWorkItem();
+    const signature = backgroundWorkSignature(item ? [item] : undefined);
+    if (signature === this.lastBackgroundSignature) return;
+    this.lastBackgroundSignature = signature;
+    this.options.onStateChange?.();
+  }
+
   private change(): void {
     if (this.snapshot) this.snapshot.version = ++this.sequence;
+    this.notifyStateChange();
   }
 
   private armTimeout(ms: number): void {
@@ -414,6 +471,7 @@ export class SideConversationSession implements SideConversationControl {
           version: ++this.sequence,
           messages: [],
         };
+        this.notifyStateChange();
         this.creating = Promise.resolve()
           .then(() =>
             this.options.create(request.context, (event) =>

@@ -15,6 +15,7 @@ import {
 } from "@yep-anywhere/shared";
 import type {
   AgentActivity,
+  BackgroundWorkItem,
   PendingInputType,
   SessionRetryStatus,
 } from "@yep-anywhere/shared";
@@ -627,6 +628,8 @@ export class Supervisor {
       abort,
       isProcessAlive,
       hasPendingBackgroundWork,
+      getPendingBackgroundWork,
+      onBackgroundWorkChange,
       setMaxThinkingTokens,
       interrupt,
       steer,
@@ -656,6 +659,8 @@ export class Supervisor {
       abortFn: abort,
       isProcessAlive,
       hasPendingBackgroundWork,
+      getPendingBackgroundWork,
+      onBackgroundWorkChange,
       pid: () => {
         const p = result.pid;
         return typeof p === "function" ? p() : p;
@@ -817,6 +822,8 @@ export class Supervisor {
       abort,
       isProcessAlive,
       hasPendingBackgroundWork,
+      getPendingBackgroundWork,
+      onBackgroundWorkChange,
       setMaxThinkingTokens,
       interrupt,
       steer,
@@ -845,6 +852,8 @@ export class Supervisor {
       abortFn: abort,
       isProcessAlive,
       hasPendingBackgroundWork,
+      getPendingBackgroundWork,
+      onBackgroundWorkChange,
       pid: () => {
         const p = result.pid;
         return typeof p === "function" ? p() : p;
@@ -1742,17 +1751,39 @@ export class Supervisor {
             event.state.type === "waiting-input"
               ? pendingInputTypeFromRequest(event.state.request)
               : undefined;
+          const pendingBackground =
+            event.state.type === "idle" && process.hasPendingBackgroundWork;
+          const backgroundWork = pendingBackground
+            ? process.backgroundWork
+            : undefined;
           this.emitAgentActivityChange(
             process.sessionId,
             process.projectId,
             event.state.type,
             pendingInputType,
             process.retryStatus,
-            event.state.type === "idle" && process.hasPendingBackgroundWork,
+            pendingBackground,
+            backgroundWork,
           );
         }
         // Emit worker activity on any state change (affects hasActiveWork)
         this.emitWorkerActivity();
+      } else if (event.type === "background-work-change") {
+        if (process.state.type === "idle") {
+          const backgroundWork = process.backgroundWork;
+          const pendingBackground =
+            backgroundWork.length > 0 || process.hasPendingBackgroundWork;
+          this.emitAgentActivityChange(
+            process.sessionId,
+            process.projectId,
+            "idle",
+            undefined,
+            process.retryStatus,
+            pendingBackground,
+            pendingBackground ? backgroundWork : undefined,
+          );
+          this.emitWorkerActivity();
+        }
       } else if (event.type === "retry-status") {
         // A retry keeps the turn open, so the activity does not change; this
         // re-broadcasts the same activity carrying the new backoff state.
@@ -2011,6 +2042,7 @@ export class Supervisor {
     pendingInputType?: PendingInputType,
     retryStatus?: SessionRetryStatus,
     hasPendingBackgroundWork = false,
+    backgroundWork?: BackgroundWorkItem[],
   ): void {
     if (!this.eventBus) return;
 
@@ -2022,6 +2054,11 @@ export class Supervisor {
       pendingInputType,
       ...(retryStatus ? { retryStatus } : {}),
       ...(hasPendingBackgroundWork ? { hasPendingBackgroundWork } : {}),
+      ...(hasPendingBackgroundWork &&
+      backgroundWork &&
+      backgroundWork.length > 0
+        ? { backgroundWork }
+        : {}),
       timestamp: new Date().toISOString(),
     };
     this.eventBus.emit(event);

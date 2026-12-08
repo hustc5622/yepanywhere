@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { AppMessage } from "./app-types.js";
+import { BackgroundWorkItemSchema } from "./background-work.js";
 import { CodexAsyncMessageSchema } from "./codex-async-message.js";
 
 /** Product defaults confirmed for the first display-projection rollout. */
@@ -491,6 +492,7 @@ export const SessionDisplayActivitySchema = z
     tools: z.array(SessionDisplayToolStepSchema),
     runningCount: z.number().int().nonnegative(),
     isCompacting: z.boolean().optional(),
+    backgroundWork: z.array(BackgroundWorkItemSchema).optional(),
   })
   .strict();
 export const SessionDisplaySnapshotSchema = z

@@ -1,5 +1,6 @@
 import type {
   AgentActivity,
+  BackgroundWorkItem,
   SessionDisplayActivity,
   SessionLastTurnStatus,
   SessionRuntime,
@@ -55,6 +56,8 @@ export interface SessionRuntimeProcess {
   getPendingInputRequest?: () => { type: string; id?: string } | null;
   /** Idle, but provider-side background work will start a turn on its own. */
   hasPendingBackgroundWork?: boolean;
+  /** Structured details for active background work items, when available. */
+  backgroundWork?: BackgroundWorkItem[];
   /** How the most recent turn ended, cleared when the next one starts. */
   lastTurnOutcome?: SessionLifecycleTurnOutcome;
 }
@@ -158,10 +161,15 @@ export function resolveSessionLifecycle(
       ? externalActivity
       : undefined;
 
+  const backgroundWorkItems =
+    Boolean(process) && activity === "idle" && process?.backgroundWork?.length
+      ? process.backgroundWork
+      : undefined;
   const backgroundWork =
     Boolean(process) &&
     activity === "idle" &&
-    process?.hasPendingBackgroundWork === true;
+    (process?.hasPendingBackgroundWork === true ||
+      Boolean(backgroundWorkItems?.length));
   const isExternal = ownership.owner === "external" && externalActive;
   const isBusy = isBusyActivity(activity) || isExternal || backgroundWork;
   const hasResidentWorker = Boolean(process && activity === "idle");
@@ -177,6 +185,9 @@ export function resolveSessionLifecycle(
     isBusy,
     hasResidentWorker,
     ...(backgroundWork ? { hasPendingBackgroundWork: true } : {}),
+    ...(backgroundWork && backgroundWorkItems
+      ? { backgroundWork: backgroundWorkItems }
+      : {}),
     canArchive: !isBusy,
     ...block,
   };

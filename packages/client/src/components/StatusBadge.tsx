@@ -1,5 +1,10 @@
+import type { BackgroundWorkItem } from "@yep-anywhere/shared";
 import type { AgentActivity } from "../hooks/useFileActivity";
 import { useI18n } from "../i18n";
+import {
+  backgroundWorkItemTitle,
+  formatBackgroundWorkTooltip,
+} from "../lib/backgroundWork";
 import {
   type SessionStatusBadgeState,
   resolveSessionStatusBadge,
@@ -16,6 +21,7 @@ type NotificationVariant =
   | "failed"
   | "hold"
   | "background"
+  | "side-conversation"
   | "interrupted"
   | "incomplete";
 type PendingInputType = "tool-approval" | "user-question";
@@ -39,6 +45,8 @@ interface SessionStatusBadgeProps {
   retryStatus?: SessionRetryStatus;
   /** The idle owned process still runs provider background work. */
   hasPendingBackgroundWork?: boolean;
+  /** Structured details for active background work items, when available. */
+  backgroundWork?: BackgroundWorkItem[];
 }
 
 interface CountBadgeProps {
@@ -111,12 +119,39 @@ export function useSessionStatusBadgeView(
       };
     case "hold":
       return { variant: "hold", label: t("statusBadgeHold") };
-    case "background":
+    case "background": {
+      const items = state.backgroundWork;
+      if (state.sideConversationOnly && items && items.length > 0) {
+        const primary = items[0];
+        const running = items.some((item) => item.status === "running");
+        const baseTitle = running
+          ? t("statusBadgeSideConversationRunningTitle")
+          : t("statusBadgeSideConversationTitle");
+        const extra =
+          primary && primary.label !== "Side conversation"
+            ? backgroundWorkItemTitle(primary, t)
+            : primary?.detail;
+        return {
+          variant: "side-conversation",
+          label: running
+            ? t("statusBadgeSideConversationRunning")
+            : t("statusBadgeSideConversation"),
+          title: extra ? `${extra}\n${baseTitle}` : baseTitle,
+        };
+      }
+      const count = items?.length ?? 0;
       return {
         variant: "background",
-        label: t("statusBadgeBackground"),
-        title: t("statusBadgeBackgroundTitle"),
+        label:
+          count > 1
+            ? t("statusBadgeBackgroundCount", { count: String(count) })
+            : t("statusBadgeBackground"),
+        title:
+          items && items.length > 0
+            ? formatBackgroundWorkTooltip(items, t)
+            : t("statusBadgeBackgroundTitle"),
       };
+    }
     case "failed":
       return {
         variant: "failed",
@@ -153,6 +188,7 @@ export function SessionStatusBadge({
   lastErrorMessage,
   retryStatus,
   hasPendingBackgroundWork,
+  backgroundWork,
 }: SessionStatusBadgeProps) {
   const state = resolveSessionStatusBadge({
     pendingInputType,
@@ -162,6 +198,7 @@ export function SessionStatusBadge({
     lastErrorMessage,
     retryStatus,
     hasPendingBackgroundWork,
+    backgroundWork,
   });
   const view = useSessionStatusBadgeView(state);
   if (state?.kind === "running") return <ThinkingIndicator variant="pill" />;

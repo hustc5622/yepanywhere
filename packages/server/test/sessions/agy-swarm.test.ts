@@ -13,6 +13,7 @@ import { readAgyTranscriptTail } from "../../src/sessions/agy-store.js";
 import {
   classifyAgySwarmRole,
   hasActiveAgySwarmWorkersSync,
+  listActiveAgySwarmBackgroundWorkSync,
   readAgySwarmSnapshotSync,
   summarizeAgyMemberTranscriptSync,
 } from "../../src/sessions/agy-swarm.js";
@@ -171,6 +172,7 @@ describe("Antigravity native Swarm & Subagent support", () => {
     );
 
     // Worker 1 (`w-carbon`): actively running a command (not yielded yet)
+    const lastWorkerActivity = new Date(Date.now() - 120_000).toISOString();
     writeLines(
       join(
         dataDir,
@@ -184,7 +186,7 @@ describe("Antigravity native Swarm & Subagent support", () => {
         {
           step_index: 0,
           type: "PLANNER_RESPONSE",
-          created_at: new Date().toISOString(),
+          created_at: lastWorkerActivity,
           model: "gemini-4-carbon-low",
           input_tokens: 1200,
           output_tokens: 60,
@@ -351,6 +353,12 @@ describe("Antigravity native Swarm & Subagent support", () => {
 
     // Active worker keeps `hasPendingBackgroundWork` true
     expect(hasActiveAgySwarmWorkersSync(COORD_ID, dataDir)).toBe(true);
+    const workerItem = listActiveAgySwarmBackgroundWorkSync(
+      COORD_ID,
+      dataDir,
+    ).find((item) => item.id === `swarm:${WORKER_CARBON_ID}`);
+    expect(workerItem?.lastActivityAt).toBe(lastWorkerActivity);
+    expect(workerItem?.startedAt).toBeUndefined();
 
     // Incremental board slice (`sinceSeq`) respects `limit`
     const delta = readAgySwarmSnapshotSync(COORD_ID, {

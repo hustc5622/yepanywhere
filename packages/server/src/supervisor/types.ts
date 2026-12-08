@@ -1,5 +1,6 @@
 import type {
   AgentActivity,
+  BackgroundWorkItem,
   CodexAsyncMessage,
   CodexBranchState,
   ContextCompactEvent,
@@ -314,6 +315,8 @@ export interface ProcessInfo {
    * command or timer) that will start a turn on its own.
    */
   hasPendingBackgroundWork?: boolean;
+  /** Structured details for active background work items, when available. */
+  backgroundWork?: BackgroundWorkItem[];
   /** Outcome of the most recent turn, cleared when the next turn starts. */
   lastTurnOutcome?: ProcessTurnOutcome;
 }
@@ -328,6 +331,7 @@ export type ProcessEvent =
   | { type: "complete" }
   | { type: "terminated"; reason: string; error?: Error }
   | { type: "retry-status"; retryStatus?: SessionRetryStatus }
+  | { type: "background-work-change" }
   | {
       type: "deferred-queue";
       messages: {

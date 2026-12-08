@@ -1,4 +1,5 @@
 import {
+  type BackgroundWorkItem,
   type SessionKind,
   collapseEditForkFamilies,
   getSessionArchiveBlock,
@@ -124,10 +125,11 @@ function updateRuntimeSnapshot(
   ownership: GlobalSessionItem["ownership"],
   activity: GlobalSessionItem["activity"],
   hasPendingBackgroundWork = false,
+  backgroundWork?: BackgroundWorkItem[],
 ): GlobalSessionItem["runtime"] {
   // Background work only counts for an owned process that is idle.
   const background =
-    hasPendingBackgroundWork &&
+    (hasPendingBackgroundWork || Boolean(backgroundWork?.length)) &&
     ownership.owner === "self" &&
     activity === "idle";
   const isBusy =
@@ -144,6 +146,10 @@ function updateRuntimeSnapshot(
     isBusy,
     hasResidentWorker: ownership.owner === "self" && activity === "idle",
     hasPendingBackgroundWork: background || undefined,
+    backgroundWork:
+      background && backgroundWork && backgroundWork.length > 0
+        ? backgroundWork
+        : undefined,
     canArchive: !isBusy,
     archiveBlockCode: block.archiveBlockCode,
     archiveBlockReason: block.archiveBlockReason,
@@ -625,6 +631,7 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
               event.ownership,
               activity,
               session.runtime?.hasPendingBackgroundWork,
+              session.runtime?.backgroundWork,
             ),
           };
         }),
@@ -677,6 +684,7 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
               session.ownership,
               event.activity,
               event.hasPendingBackgroundWork,
+              event.backgroundWork,
             ),
           };
         }),

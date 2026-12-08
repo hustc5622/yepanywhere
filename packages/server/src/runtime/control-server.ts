@@ -583,7 +583,13 @@ export function createRuntimeControlApp(
               ),
               retryStatus: process.retryStatus,
               ...(process.hasPendingBackgroundWork
-                ? { hasPendingBackgroundWork: true }
+                ? {
+                    hasPendingBackgroundWork: true,
+                    ...(process.backgroundWork &&
+                    process.backgroundWork.length > 0
+                      ? { backgroundWork: process.backgroundWork }
+                      : {}),
+                  }
                 : {}),
               timestamp,
             });

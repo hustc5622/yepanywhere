@@ -234,6 +234,22 @@ export function createSessionSubscription(
             emit("deferred-queue", { messages: event.messages });
             break;
 
+          case "background-work-change": {
+            const current = process.state.type;
+            const work = current === "idle" ? process.backgroundWork : [];
+            emit("status", {
+              state: current,
+              ...(current === "idle" &&
+              (work.length > 0 || process.hasPendingBackgroundWork)
+                ? {
+                    hasPendingBackgroundWork: true,
+                    ...(work.length > 0 ? { backgroundWork: work } : {}),
+                  }
+                : {}),
+            });
+            break;
+          }
+
           case "complete":
             if (augmenter) {
               await augmenter.flush();

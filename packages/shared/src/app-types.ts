@@ -1,3 +1,4 @@
+import type { BackgroundWorkItem } from "./background-work.js";
 import type { CodexAsyncMessage } from "./codex-async-message.js";
 /**
  * App-specific types that extend SDK types with runtime/computed fields.
@@ -275,6 +276,8 @@ export interface SessionRuntime {
    * the agent. The session accepts new prompts, but archiving would kill it.
    */
   hasPendingBackgroundWork?: boolean;
+  /** Structured details for the active background items, when reported by the provider. */
+  backgroundWork?: BackgroundWorkItem[];
   canArchive: boolean;
   archiveBlockCode?: SessionArchiveBlockCode;
   archiveBlockReason?: string;
