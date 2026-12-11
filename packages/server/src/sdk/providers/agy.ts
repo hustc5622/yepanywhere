@@ -41,17 +41,21 @@ import { AcpCommandTracker } from "../../agent-commands/acp-commands.js";
 import { readAgentCommandCache } from "../../agent-commands/command-cache.js";
 import { getLogger } from "../../logging/logger.js";
 import {
-  type AgySystemAssignment,
+  type AgyTranscriptStep,
   agyTranscriptPath,
   readAgyRecentSystemMessages,
+  readAgySystemAssignment,
+  readAgyTranscriptStepsAfter,
   readAgyTranscriptTail,
   resolveAgyDataDir,
 } from "../../sessions/agy-store.js";
 import { listActiveAgySwarmBackgroundWorkSync } from "../../sessions/agy-swarm.js";
 import {
   canonicalizeAgyToolName,
+  cleanAgyToolOutput,
   normalizeAgyToolArguments,
   readAgyToolTiming,
+  splitAgyToolCallTarget,
 } from "../../sessions/agy-tools.js";
 import { createAgySideConversation } from "../../side-conversations/agy.js";
 import { SideConversationSession } from "../../side-conversations/session.js";
@@ -96,7 +100,7 @@ import {
   parseAgyUserStatusIdentity,
   parseAgyUserStatusModels,
 } from "./agy-models.js";
-import { ensureAgySplitProxy, getAgyUpstreamFailure } from "./agy-network.js";
+import { getAgyUpstreamFailure, googleSplitProxyEnv } from "./agy-network.js";
 import {
   type AgyLanguageServerLaunch,
   attachAgyClientLanguageServerFromLog,
@@ -204,11 +208,15 @@ function toolUseMessage(
   id: string,
   nativeName: string,
   rawInput: unknown,
+  subagentId?: string,
 ): SDKMessage {
   return {
     type: "assistant",
     uuid: randomUUID(),
     session_id: sessionId,
+    ...(subagentId
+      ? { isSubagent: true, isSidechain: true, agentId: subagentId }
+      : {}),
     message: {
       role: "assistant",
       content: [
@@ -229,6 +237,7 @@ function toolResultMessage(
   update: { content?: unknown; rawOutput?: unknown },
   failed: boolean,
   startedAtMs?: number,
+  subagentId?: string,
 ): SDKMessage {
   const raw = update.rawOutput;
   const timing = readAgyToolTiming(
@@ -247,6 +256,9 @@ function toolResultMessage(
     type: "user",
     uuid: randomUUID(),
     session_id: sessionId,
+    ...(subagentId
+      ? { isSubagent: true, isSidechain: true, agentId: subagentId }
+      : {}),
     message: {
       role: "user",
       content: [
@@ -266,6 +278,12 @@ function toolResultMessage(
  * Convert one non-text ACP update into SDK messages. `seen` remembers each
  * call's name and last input so in-flight status changes (pending approval
  * and back) do not re-emit an unchanged tool row.
+ *
+ * `agy acp` bridges child subagent / Swarm worker tool calls over the parent
+ * session's update stream with `toolCallId = "<childConversationId>:<callId>"`.
+ * Keep the raw composite id in `seen` / `names`, strip the prefix on the
+ * emitted tool blocks so they match the child's persisted ids, and tag the
+ * messages as subagent traffic so they never pollute the parent timeline.
  */
 export function convertAgyUpdate(
   update: SessionUpdate,
@@ -277,6 +295,7 @@ export function convertAgyUpdate(
   switch (update.sessionUpdate) {
     case "tool_call":
     case "tool_call_update": {
+      const target = splitAgyToolCallTarget(update.toolCallId, sessionId);
       const previous = seen.get(update.toolCallId);
       const name =
         update.sessionUpdate === "tool_call" || !previous
@@ -287,16 +306,25 @@ export function convertAgyUpdate(
       const inputKey = raw === undefined ? "" : JSON.stringify(raw);
       if (!previous || (raw !== undefined && inputKey !== previous.input)) {
         seen.set(update.toolCallId, { name, input: inputKey });
-        messages.push(toolUseMessage(sessionId, update.toolCallId, name, raw));
+        messages.push(
+          toolUseMessage(
+            sessionId,
+            target.callId,
+            name,
+            raw,
+            target.subagentId,
+          ),
+        );
       }
       if (update.status === "completed" || update.status === "failed") {
         messages.push(
           toolResultMessage(
             sessionId,
-            update.toolCallId,
+            target.callId,
             update,
             update.status === "failed",
             startedAtMs,
+            target.subagentId,
           ),
         );
       }
@@ -429,6 +457,22 @@ function isAgyWorkUpdate(notification: SessionNotification): boolean {
   return AGY_WORK_UPDATES.has(notification.update.sessionUpdate);
 }
 
+function isAgyBridgedSubagentUpdate(
+  notification: SessionNotification,
+  parentSessionId: string | null,
+): boolean {
+  const update = notification.update;
+  if (
+    update.sessionUpdate !== "tool_call" &&
+    update.sessionUpdate !== "tool_call_update"
+  ) {
+    return false;
+  }
+  return Boolean(
+    splitAgyToolCallTarget(update.toolCallId, parentSessionId).subagentId,
+  );
+}
+
 function isAgyTextUpdate(notification: SessionNotification): boolean {
   const kind = notification.update.sessionUpdate;
   return kind === "agent_message_chunk" || kind === "agent_thought_chunk";
@@ -449,6 +493,8 @@ interface AgyBackgroundUnit {
   wakesSession?: boolean;
   syntheticId?: boolean;
   agentId?: string;
+  /** Transcript step where this background unit was launched, once observed on disk. */
+  createdStep?: number;
 }
 
 const AGY_BACKGROUND_WORK_MAX_ITEMS = 20;
@@ -801,18 +847,195 @@ function recordAgyBackgroundUnitOnCompletion(
   }
 }
 
-function reconcileAgyBackgroundUnitsFromSystemMessages(
-  messages: readonly AgySystemAssignment[],
+function backgroundUnitKindForTool(
+  nativeName: string,
+): AgyBackgroundUnit["kind"] | null {
+  switch (nativeName) {
+    case "run_command":
+      return "command";
+    case "run_workflow":
+      return "workflow";
+    case "schedule":
+      return "schedule";
+    case "invoke_subagent":
+      return "subagent";
+    default:
+      return null;
+  }
+}
+
+function extractAgyTranscriptBackgroundId(
+  kind: AgyBackgroundUnit["kind"],
+  rawContent: string | undefined,
+): string | undefined {
+  if (!rawContent) return undefined;
+  const text = cleanAgyToolOutput(rawContent);
+  if (kind === "command" || kind === "workflow") {
+    return AGY_BG_TASK_OUTPUT_RE.exec(text)?.[1]?.trim() || undefined;
+  }
+  if (kind === "schedule") {
+    return AGY_TASK_ID_FIELD_RE.exec(text)?.[1]?.trim() || undefined;
+  }
+  if (kind === "subagent") {
+    return AGY_UUID_RE.exec(text)?.[0] || undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Reconcile pending background units against newly appended transcript steps in
+ * causal step order:
+ * 1. Bind units launched in this slice to their persisted `createdStep` and
+ *    upgrade synthetic keys (`subagent:call_...`) when the `GENERIC` receipt on
+ *    disk carries the real conversation / task id omitted from the live ACP
+ *    `tool_call_update(completed)` frame.
+ * 2. Retire units whose `<SYSTEM_MESSAGE>` wake-up appears at a strictly later
+ *    `stepIndex`, whether that wake-up happened inside the same `session/prompt`
+ *    or in a subsequent agent-initiated turn.
+ */
+export function reconcileAgyBackgroundUnitsFromTranscript(
+  steps: readonly AgyTranscriptStep[],
   units: Map<string, AgyBackgroundUnit>,
-  protectedKeys?: ReadonlySet<string>,
 ): void {
-  if (units.size === 0 || messages.length === 0) return;
-  for (const msg of messages) {
-    if (msg.isSwarmDoorbell) continue;
+  if (units.size === 0 || steps.length === 0) return;
+
+  for (let index = 0; index < steps.length; index++) {
+    const step = steps[index];
+    if (!step || step.type !== "PLANNER_RESPONSE" || !step.toolCalls.length) {
+      continue;
+    }
+    const genericSteps: AgyTranscriptStep[] = [];
+    for (let lookahead = index + 1; lookahead < steps.length; lookahead++) {
+      const next = steps[lookahead];
+      if (!next) continue;
+      if (next.type === "GENERIC") {
+        genericSteps.push(next);
+        continue;
+      }
+      if (next.type === "SYSTEM_MESSAGE") continue;
+      break;
+    }
+    for (let callIdx = 0; callIdx < step.toolCalls.length; callIdx++) {
+      const call = step.toolCalls[callIdx];
+      if (!call) continue;
+      const kind = backgroundUnitKindForTool(call.name);
+      if (!kind) continue;
+      const generic = genericSteps[callIdx];
+      if (
+        (kind === "command" || kind === "workflow") &&
+        call.args.IsDaemon !== true &&
+        generic &&
+        generic.status !== "RUNNING" &&
+        !AGY_BG_TASK_OUTPUT_RE.test(generic.content ?? "")
+      ) {
+        continue;
+      }
+      const anchorStep = generic?.stepIndex ?? step.stepIndex;
+      const explicitId = extractAgyTranscriptBackgroundId(
+        kind,
+        generic?.content,
+      );
+      if (explicitId) {
+        const direct = units.get(explicitId);
+        if (direct && direct.createdStep === undefined) {
+          direct.createdStep = anchorStep;
+          continue;
+        }
+      }
+      for (const [oldKey, unit] of [...units.entries()]) {
+        if (
+          unit.createdStep !== undefined ||
+          !unit.syntheticId ||
+          unit.kind !== kind
+        ) {
+          continue;
+        }
+        unit.createdStep = anchorStep;
+        if (explicitId && explicitId !== oldKey) {
+          units.delete(oldKey);
+          units.set(explicitId, {
+            ...unit,
+            syntheticId: false,
+            ...(kind === "subagent" && AGY_UUID_RE.test(explicitId)
+              ? { agentId: explicitId }
+              : {}),
+          });
+        }
+        break;
+      }
+    }
+  }
+
+  for (const step of steps) {
+    if (step.type === "PLANNER_RESPONSE" && step.toolCalls.length > 0) {
+      for (const call of step.toolCalls) {
+        if (call.name === "manage_task") {
+          const action = call.args.Action ?? call.args.action;
+          const taskId = call.args.TaskId ?? call.args.taskId;
+          if (action === "kill" && typeof taskId === "string") {
+            const target = taskId.trim();
+            for (const [key, unit] of [...units.entries()]) {
+              if (
+                unit.createdStep !== undefined &&
+                unit.createdStep >= step.stepIndex
+              ) {
+                continue;
+              }
+              if (
+                key === target ||
+                key.endsWith(`/${target}`) ||
+                target.endsWith(`/${key}`)
+              ) {
+                units.delete(key);
+              }
+            }
+          }
+        } else if (call.name === "manage_subagents") {
+          const action = call.args.Action ?? call.args.action;
+          if (action === "kill_all") {
+            for (const [key, unit] of [...units.entries()]) {
+              if (
+                unit.kind === "subagent" &&
+                (unit.createdStep === undefined ||
+                  unit.createdStep < step.stepIndex)
+              ) {
+                units.delete(key);
+              }
+            }
+          } else if (action === "kill") {
+            const ids = call.args.ConversationIds ?? call.args.conversationIds;
+            if (Array.isArray(ids)) {
+              for (const rawId of ids) {
+                if (typeof rawId !== "string") continue;
+                const target = rawId.trim();
+                const existing = units.get(target);
+                if (
+                  existing &&
+                  (existing.createdStep === undefined ||
+                    existing.createdStep < step.stepIndex)
+                ) {
+                  units.delete(target);
+                }
+              }
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if (step.type !== "SYSTEM_MESSAGE") continue;
+    const msg = readAgySystemAssignment(step.content);
+    if (!msg || msg.isSwarmDoorbell) continue;
     let matched = false;
     const sender = msg.sender?.trim();
     for (const [key, unit] of [...units.entries()]) {
-      if (unit.syntheticId || protectedKeys?.has(key)) continue;
+      if (unit.syntheticId) continue;
+      if (
+        unit.createdStep !== undefined &&
+        unit.createdStep >= step.stepIndex
+      ) {
+        continue;
+      }
       const matchesSender =
         Boolean(sender) &&
         (sender === key ||
@@ -824,13 +1047,25 @@ function reconcileAgyBackgroundUnitsFromSystemMessages(
       }
     }
     if (!matched) {
-      // One-shot timers or background tasks without an echoed ID wake via a
-      // generic system message; retire the oldest synthetic non-recurring unit.
       for (const [key, unit] of units) {
-        if (unit.syntheticId && !unit.recurring && !protectedKeys?.has(key)) {
-          units.delete(key);
-          break;
+        if (!unit.syntheticId || unit.recurring) continue;
+        if (
+          unit.createdStep !== undefined &&
+          unit.createdStep >= step.stepIndex
+        ) {
+          continue;
         }
+        units.delete(key);
+        break;
+      }
+    }
+  }
+
+  const latestStep = steps.at(-1)?.stepIndex;
+  if (latestStep !== undefined) {
+    for (const unit of units.values()) {
+      if (unit.createdStep === undefined) {
+        unit.createdStep = latestStep;
       }
     }
   }
@@ -859,6 +1094,8 @@ interface AgySessionState {
   toolSeen: Map<string, { name: string; input: string }>;
   /** Calls reported started and not yet completed or failed, with start time. */
   openCalls: Map<string, number>;
+  /** Start times of bridged child subagent tool calls (for duration only; never parent keepalive). */
+  subagentOpenCalls: Map<string, number>;
   /**
    * Background commands, timers (`schedule`), and subagents (`invoke_subagent`)
    * whose initial ACP tool call already returned `"completed"`, while their
@@ -1216,6 +1453,7 @@ export class AgyProvider implements AgentProvider {
       toolNames: new Map(),
       toolSeen: new Map(),
       openCalls: new Map(),
+      subagentOpenCalls: new Map(),
       backgroundUnits: new Map(),
       cancelledCalls: new Set(),
       turnEndedAt: 0,
@@ -1686,6 +1924,10 @@ export class AgyProvider implements AgentProvider {
         sessionId,
         this.dataDir ?? resolveAgyDataDir(),
       );
+      if (resumeId) {
+        state.turnEndStep =
+          (await readAgyTranscriptTail(transcriptPath))?.stepIndex ?? null;
+      }
       const messages = queue.generator();
       let pendingMessage:
         | Promise<IteratorResult<QueuedUserMessage>>
@@ -1708,6 +1950,7 @@ export class AgyProvider implements AgentProvider {
             if (pendingMessage === next) arrived = result;
           });
         }
+        yield* this.drainIdleSubagentUpdates(updateQueue, sessionId, state);
         if (!(await this.hasAgentWork(updateQueue, state, transcriptPath))) {
           const woke = await Promise.race([
             pendingMessage.then((result) => ({ result })),
@@ -1746,11 +1989,11 @@ export class AgyProvider implements AgentProvider {
             state.promptActive = false;
             state.prompt = null;
             state.turnEndedAt = Date.now();
-            state.turnEndStep =
-              state.backgroundUnits.size > 0
-                ? ((await readAgyTranscriptTail(transcriptPath))?.stepIndex ??
-                  null)
-                : null;
+            if (state.backgroundUnits.size > 0) {
+              const latest = (await readAgyTranscriptTail(transcriptPath))
+                ?.stepIndex;
+              if (latest !== undefined) state.turnEndStep = latest;
+            }
           }
           continue;
         }
@@ -1792,11 +2035,11 @@ export class AgyProvider implements AgentProvider {
           state.prompt = null;
           state.agentTurn = null;
           state.turnEndedAt = Date.now();
-          state.turnEndStep =
-            state.backgroundUnits.size > 0
-              ? ((await readAgyTranscriptTail(transcriptPath))?.stepIndex ??
-                null)
-              : null;
+          if (state.backgroundUnits.size > 0) {
+            const latest = (await readAgyTranscriptTail(transcriptPath))
+              ?.stepIndex;
+            if (latest !== undefined) state.turnEndStep = latest;
+          }
         }
       }
     } catch (error) {
@@ -2028,7 +2271,15 @@ export class AgyProvider implements AgentProvider {
         const notification = updateQueue.shift();
         if (!notification || notification.sessionId !== sessionId) continue;
         const update = notification.update;
-        if (state.agentTurn && isAgyWorkUpdate(notification)) {
+        const bridgedSubagent = isAgyBridgedSubagentUpdate(
+          notification,
+          sessionId,
+        );
+        if (
+          state.agentTurn &&
+          isAgyWorkUpdate(notification) &&
+          !bridgedSubagent
+        ) {
           state.agentTurn.lastUpdateAt = Date.now();
         }
         if (
@@ -2055,12 +2306,16 @@ export class AgyProvider implements AgentProvider {
           update.sessionUpdate === "tool_call" ||
           update.sessionUpdate === "tool_call_update"
         ) {
+          const status = update.status as string | undefined;
+          if (bridgedSubagent) {
+            yield* this.emitBridgedSubagentToolUpdate(update, sessionId, state);
+            continue;
+          }
           const nativeName = agyNativeToolName(update, state.toolNames);
           if (nativeName && nativeName !== "tool") {
             turnCallNames.set(update.toolCallId, nativeName);
           }
           const startedAtMs = state.openCalls.get(update.toolCallId);
-          const status = update.status as string | undefined;
           if (
             status === "completed" ||
             status === "failed" ||
@@ -2130,25 +2385,27 @@ export class AgyProvider implements AgentProvider {
       yield thinkingMessage(sessionId, thinkingId, thinking);
     }
     if (textDirty && text) yield textMessage(sessionId, textId, text);
+    const settleTurnBackgroundWork = async () => {
+      dropNonBackgroundTurnCalls();
+      if (state.backgroundUnits.size > 0) {
+        const recentSteps = await readAgyTranscriptStepsAfter(
+          transcriptPath,
+          state.turnEndStep,
+        );
+        reconcileAgyBackgroundUnitsFromTranscript(
+          recentSteps,
+          state.backgroundUnits,
+        );
+        const newest = recentSteps.at(-1)?.stepIndex;
+        if (newest !== undefined) state.turnEndStep = newest;
+      }
+    };
     if (!owner) {
       const agentTurn = state.agentTurn;
       if (!agentTurn || signal.aborted) return;
       if (!agentSettled && !agentTurn.cancelled) return;
       if (agentTurn.cancelled) dropTurnCalls();
-      else {
-        dropNonBackgroundTurnCalls();
-        if (state.backgroundUnits.size > 0) {
-          const sysMessages = await readAgyRecentSystemMessages(
-            transcriptPath,
-            state.turnEndStep,
-          );
-          reconcileAgyBackgroundUnitsFromSystemMessages(
-            sysMessages,
-            state.backgroundUnits,
-            turnBackgroundUnits,
-          );
-        }
-      }
+      else await settleTurnBackgroundWork();
       yield {
         type: "result",
         session_id: sessionId,
@@ -2161,20 +2418,7 @@ export class AgyProvider implements AgentProvider {
       const result = await owner.promise;
       if (result.stopReason === "cancelled" || result.stopReason === "refusal")
         dropTurnCalls();
-      else {
-        dropNonBackgroundTurnCalls();
-        if (state.backgroundUnits.size > 0) {
-          const sysMessages = await readAgyRecentSystemMessages(
-            transcriptPath,
-            state.turnEndStep,
-          );
-          reconcileAgyBackgroundUnitsFromSystemMessages(
-            sysMessages,
-            state.backgroundUnits,
-            turnBackgroundUnits,
-          );
-        }
-      }
+      else await settleTurnBackgroundWork();
       if (result.stopReason === "refusal") {
         yield {
           type: "error",
@@ -2242,6 +2486,68 @@ export class AgyProvider implements AgentProvider {
     state.prompt = trackPrompt(client.prompt(sessionId, blocks));
   }
 
+  private *emitBridgedSubagentToolUpdate(
+    update: Extract<
+      SessionUpdate,
+      { sessionUpdate: "tool_call" | "tool_call_update" }
+    >,
+    sessionId: string,
+    state: AgySessionState,
+  ): Generator<SDKMessage> {
+    const status = update.status as string | undefined;
+    const startedAtMs = state.subagentOpenCalls.get(update.toolCallId);
+    if (
+      status === "completed" ||
+      status === "failed" ||
+      isAgyCancelledCallStatus(status)
+    ) {
+      state.subagentOpenCalls.delete(update.toolCallId);
+    } else if (
+      !state.subagentOpenCalls.has(update.toolCallId) &&
+      !state.cancelledCalls.has(update.toolCallId)
+    ) {
+      state.subagentOpenCalls.set(update.toolCallId, Date.now());
+    }
+    yield* convertAgyUpdate(
+      update,
+      sessionId,
+      state.toolSeen,
+      state.toolNames,
+      startedAtMs,
+    );
+  }
+
+  /**
+   * Forward bridged child subagent tool updates that arrive while the parent
+   * session is idle (e.g. a Swarm worker calling an MCP tool after the
+   * coordinator finished its turn) without opening a parent `agentTurn`.
+   */
+  private *drainIdleSubagentUpdates(
+    updateQueue: SessionNotification[],
+    sessionId: string,
+    state: AgySessionState,
+  ): Generator<SDKMessage> {
+    for (let index = 0; index < updateQueue.length; ) {
+      const notification = updateQueue[index];
+      if (
+        !notification ||
+        notification.sessionId !== sessionId ||
+        !isAgyBridgedSubagentUpdate(notification, sessionId)
+      ) {
+        index += 1;
+        continue;
+      }
+      updateQueue.splice(index, 1);
+      const update = notification.update;
+      if (
+        update.sessionUpdate === "tool_call" ||
+        update.sessionUpdate === "tool_call_update"
+      ) {
+        yield* this.emitBridgedSubagentToolUpdate(update, sessionId, state);
+      }
+    }
+  }
+
   /**
    * Drop what cannot mean agy is working: status metadata, and the text of
    * a turn that just ended (agy can resolve the prompt before its last
@@ -2281,6 +2587,7 @@ export class AgyProvider implements AgentProvider {
         !notification ||
         notification.sessionId !== state.sessionId ||
         !isAgyWorkUpdate(notification) ||
+        isAgyBridgedSubagentUpdate(notification, state.sessionId) ||
         straggler
       ) {
         updateQueue.splice(index, 1);
@@ -2470,8 +2777,7 @@ export function convertAgyApproval(
  * Hosts agy must reach directly even when a proxy is configured: its ACP
  * transport and any locally routed endpoint run on this machine.
  */
-export const DEFAULT_AGY_NO_PROXY =
-  "localhost,127.0.0.1,::1,*.local,169.254.169.254";
+export { DEFAULT_AGY_NO_PROXY } from "./agy-network.js";
 
 /**
  * agy is a static binary, but services launched by launchd do not inherit
@@ -2483,8 +2789,8 @@ export const DEFAULT_AGY_NO_PROXY =
  * then pointed at a loopback split proxy (`agy-network.ts`): only Google
  * endpoints use `YEP_AGY_PROXY`, while the tools and MCP servers agy starts,
  * which inherit the variable, keep this machine's direct network. Generic
- * HTTP/ALL proxy variables are cleared for the same reason. Other providers
- * keep the runtime's own environment, and without the opt-in nothing is
+ * HTTP/ALL proxy variables are cleared for the same reason. Pi's Google AI
+ * Ultra traffic uses the same splitter. Without the opt-in nothing is
  * rewritten here.
  */
 export async function agySpawnEnv(
@@ -2501,16 +2807,7 @@ export async function agySpawnEnv(
         : binDir,
     AGY_CLI_DISABLE_AUTO_UPDATE: "true",
   };
-  const proxy = process.env.YEP_AGY_PROXY?.trim();
-  if (proxy) {
-    const split = await ensureAgySplitProxy(proxy);
-    env.HTTPS_PROXY = env.https_proxy = split;
-    env.HTTP_PROXY = env.http_proxy = "";
-    env.ALL_PROXY = env.all_proxy = "";
-    env.NO_PROXY = env.no_proxy =
-      process.env.NO_PROXY?.trim() || DEFAULT_AGY_NO_PROXY;
-  }
-  return env;
+  return { ...env, ...(await googleSplitProxyEnv()) };
 }
 
 let cachedAgyPath: { at: number; path: string | null } | null = null;

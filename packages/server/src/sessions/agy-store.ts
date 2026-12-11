@@ -663,6 +663,49 @@ export async function readAgyTranscriptTail(
 }
 
 /**
+ * Read transcript steps strictly newer than `afterStepIndex` (or all steps when
+ * `afterStepIndex` is null), widening the tail read window so long multi-step
+ * turns exceeding 256 KB do not drop earlier steps in the turn.
+ */
+export async function readAgyTranscriptStepsAfter(
+  transcriptPath: string,
+  afterStepIndex: number | null,
+  initialBytes = 256 * 1024,
+  maxWindowBytes = 16 * 1024 * 1024,
+): Promise<AgyTranscriptStep[]> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(transcriptPath, "r");
+    const { size } = await handle.stat();
+    if (size === 0) return [];
+    for (let window = initialBytes; ; window *= 4) {
+      const length = Math.min(size, window);
+      const buffer = Buffer.alloc(length);
+      await handle.read(buffer, 0, length, size - length);
+      let text = buffer.toString("utf8");
+      if (length < size) text = text.slice(text.indexOf("\n") + 1);
+      const parsedSteps = parseAgyTranscriptSteps(text);
+      const earliest = parsedSteps[0]?.stepIndex;
+      const covered =
+        length >= size ||
+        window >= maxWindowBytes ||
+        (afterStepIndex !== null &&
+          earliest !== undefined &&
+          earliest <= afterStepIndex);
+      if (covered) {
+        return afterStepIndex === null
+          ? parsedSteps
+          : parsedSteps.filter((step) => step.stepIndex > afterStepIndex);
+      }
+    }
+  } catch {
+    return [];
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+/**
  * Read `<SYSTEM_MESSAGE>` wake-ups appended after `afterStepIndex` from the
  * tail of an agy transcript so completed background tasks/timers/subagents
  * can retire their pending background keepalive entries.
@@ -672,29 +715,16 @@ export async function readAgyRecentSystemMessages(
   afterStepIndex: number | null,
   maxBytes = 256 * 1024,
 ): Promise<AgySystemAssignment[]> {
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    handle = await open(transcriptPath, "r");
-    const { size } = await handle.stat();
-    if (size === 0) return [];
-    const length = Math.min(size, maxBytes);
-    const buffer = Buffer.alloc(length);
-    await handle.read(buffer, 0, length, size - length);
-    let text = buffer.toString("utf8");
-    if (length < size) text = text.slice(text.indexOf("\n") + 1);
-    return parseAgyTranscriptSteps(text).flatMap((step) => {
-      if (step.type !== "SYSTEM_MESSAGE") return [];
-      if (afterStepIndex !== null && step.stepIndex <= afterStepIndex) {
-        return [];
-      }
-      const parsed = readAgySystemAssignment(step.content);
-      return parsed ? [parsed] : [];
-    });
-  } catch {
-    return [];
-  } finally {
-    await handle?.close().catch(() => undefined);
-  }
+  const steps = await readAgyTranscriptStepsAfter(
+    transcriptPath,
+    afterStepIndex,
+    maxBytes,
+  );
+  return steps.flatMap((step) => {
+    if (step.type !== "SYSTEM_MESSAGE") return [];
+    const parsed = readAgySystemAssignment(step.content);
+    return parsed ? [parsed] : [];
+  });
 }
 
 /**

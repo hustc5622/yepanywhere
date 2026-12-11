@@ -108,4 +108,76 @@ describe("markSubagent", () => {
       expect(result.parentToolUseId).toBe("tool-legacy");
     });
   });
+
+  describe("Antigravity bridged subagent tool calls in historical journals", () => {
+    const parentId = "f705ac1e-a526-4bfa-a20c-18e234ebe386";
+    const childId = "cca3ad2f-e64f-430d-85ce-6c99960ba276";
+
+    it("normalizes <childConversationId>:<callId> tool messages as subagent traffic and strips the prefix", () => {
+      const useMsg = markSubagent({
+        type: "assistant",
+        uuid: "u-1",
+        session_id: parentId,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: `${childId}:call_12478464163624286478`,
+              name: "mcp__lark__docx_v1_documentBlockChildren_create",
+              input: {},
+            },
+          ],
+        },
+      });
+      expect(useMsg.isSubagent).toBe(true);
+      expect(useMsg.isSidechain).toBe(true);
+      expect(useMsg.agentId).toBe(childId);
+      expect(
+        (useMsg.message as { content: Array<{ id: string }> }).content[0]?.id,
+      ).toBe("call_12478464163624286478");
+
+      const resMsg = markSubagent({
+        type: "user",
+        uuid: "u-2",
+        session_id: parentId,
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: `${childId}:call_12478464163624286478`,
+              content: "ok",
+            },
+          ],
+        },
+      });
+      expect(resMsg.isSubagent).toBe(true);
+      expect(resMsg.agentId).toBe(childId);
+      expect(
+        (resMsg.message as { content: Array<{ tool_use_id: string }> })
+          .content[0]?.tool_use_id,
+      ).toBe("call_12478464163624286478");
+    });
+
+    it("leaves parent session tool calls untouched", () => {
+      const parentTool = {
+        type: "assistant",
+        uuid: "u-3",
+        session_id: parentId,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "call_8534084312725519225",
+              name: "Bash",
+              input: {},
+            },
+          ],
+        },
+      };
+      expect(markSubagent(parentTool)).toBe(parentTool);
+    });
+  });
 });

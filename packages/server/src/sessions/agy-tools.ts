@@ -651,3 +651,59 @@ export function cleanAgyToolOutput(text: string): string {
     .replace(/^Encountered error in step execution: /u, "")
     .trimEnd();
 }
+
+const AGY_UUID_EXACT_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const AGY_V1_REALM_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const AGY_V1_ACTOR_RE =
+  /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?:@[A-Za-z0-9][A-Za-z0-9_.-]{0,63})?$/;
+const AGY_V1_LEAF_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+export function isValidAgyConversationId(id: string): boolean {
+  if (!id || id.includes("..")) return false;
+  if (AGY_UUID_EXACT_RE.test(id)) return true;
+  if (!id.startsWith("v1/")) return false;
+  const parts = id.split("/");
+  return (
+    parts.length === 4 &&
+    AGY_V1_REALM_RE.test(parts[1] ?? "") &&
+    AGY_V1_ACTOR_RE.test(parts[2] ?? "") &&
+    AGY_V1_LEAF_RE.test(parts[3] ?? "")
+  );
+}
+
+export interface AgyToolCallTarget {
+  /** Owning child conversation id when `agy acp` bridged a subagent call over the parent session. */
+  subagentId?: string;
+  /** Tool call id local to that conversation (`call_<digits>`, `toolu_...`, etc.). */
+  callId: string;
+}
+
+/**
+ * Split `agy acp`'s bridged `<subagentConversationId>:<callId>` tool call ids.
+ *
+ * When a subagent or Swarm worker executes a bridged tool (such as MCP),
+ * `agy acp` emits `session/update` under the parent `sessionId` and prefixes
+ * `toolCallId` with the child conversation id. Stripping that prefix yields
+ * both the owning subagent id and the local call id persisted in the child's
+ * own conversation store.
+ */
+export function splitAgyToolCallTarget(
+  rawToolCallId: string,
+  parentSessionId?: string | null,
+): AgyToolCallTarget {
+  let remaining = rawToolCallId;
+  let ownerId: string | undefined;
+  for (;;) {
+    const colon = remaining.indexOf(":");
+    if (colon <= 0 || colon >= remaining.length - 1) break;
+    const candidate = remaining.slice(0, colon);
+    if (!isValidAgyConversationId(candidate)) break;
+    ownerId = candidate;
+    remaining = remaining.slice(colon + 1);
+  }
+  if (ownerId && ownerId !== parentSessionId) {
+    return { subagentId: ownerId, callId: remaining };
+  }
+  return { callId: remaining };
+}

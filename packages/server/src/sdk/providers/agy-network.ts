@@ -17,6 +17,13 @@ import net from "node:net";
 import tls from "node:tls";
 import { getLogger } from "../../logging/logger.js";
 
+/**
+ * Hosts that must stay off the proxy: local ACP, loopback callbacks, and
+ * the cloud metadata address. Callers may replace this with `NO_PROXY`.
+ */
+export const DEFAULT_AGY_NO_PROXY =
+  "localhost,127.0.0.1,::1,*.local,169.254.169.254";
+
 /** Registrable domains whose traffic belongs to agy's model/auth path. */
 export const AGY_UPSTREAM_DOMAINS = [
   "googleapis.com",
@@ -292,6 +299,33 @@ export async function startAgySplitProxy(
 }
 
 let shared: { upstream: string; proxy: Promise<AgySplitProxy> } | undefined;
+
+/**
+ * Proxy variables that send only Google traffic through `YEP_AGY_PROXY`.
+ *
+ * Returns an empty object when the variable is unset, so the caller keeps
+ * the process environment. When set, `HTTPS_PROXY` is the loopback splitter
+ * and the generic proxy variables are cleared: a child that also inherited
+ * `ALL_PROXY` would otherwise skip the splitter.
+ */
+export async function googleSplitProxyEnv(
+  source: NodeJS.ProcessEnv = process.env,
+): Promise<Record<string, string>> {
+  const proxy = source.YEP_AGY_PROXY?.trim();
+  if (!proxy) return {};
+  const split = await ensureAgySplitProxy(proxy);
+  const noProxy = source.NO_PROXY?.trim() || DEFAULT_AGY_NO_PROXY;
+  return {
+    HTTPS_PROXY: split,
+    https_proxy: split,
+    HTTP_PROXY: "",
+    http_proxy: "",
+    ALL_PROXY: "",
+    all_proxy: "",
+    NO_PROXY: noProxy,
+    no_proxy: noProxy,
+  };
+}
 
 /**
  * The process-wide split proxy for `upstreamUrl`, started on first use.

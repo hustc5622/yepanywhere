@@ -85,6 +85,28 @@ process.stdin.on("data", (d) => {
           chunk("task-21 done.");
           write("PLANNER_RESPONSE", { content: "task-21 done." });
         }, 700);
+      } else if (text === "subagent-same-turn") {
+        const child = "cca3ad2f-e64f-430d-85ce-6c99960ba276";
+        write("USER_INPUT", { source: "USER_EXPLICIT", content: "<USER_REQUEST>subagent-same-turn</USER_REQUEST>" });
+        update({ sessionUpdate: "tool_call", toolCallId: "call_sub_1", name: "invoke_subagent", status: "in_progress", title: "Launch subagent", rawInput: { TypeName: "self", Role: "Writer", Prompt: "Write doc" } });
+        // Real agy emits empty live output on invoke_subagent completion; the conversationId only lands in GENERIC on disk.
+        update({ sessionUpdate: "tool_call_update", toolCallId: "call_sub_1", status: "completed", rawOutput: {} });
+        write("PLANNER_RESPONSE", { tool_calls: [{ name: "invoke_subagent", args: { TypeName: "self", Role: "Writer", Prompt: "Write doc" } }] });
+        write("GENERIC", { status: "DONE", content: "Created At: 2026-12-10T06:50:42Z\nCompleted At: 2026-12-10T06:50:51Z\nCreated the following subagent:\n{\n  \"conversationId\": \"" + child + "\"\n}" });
+        chunk("Subagent launched.");
+        write("PLANNER_RESPONSE", { content: "Subagent launched." });
+        // Bridged subagent MCP tool calls stream under the parent sessionId with <childId>:<callId>.
+        update({ sessionUpdate: "tool_call", toolCallId: child + ":call_child_mcp_1", name: "call_mcp_tool", status: "in_progress", title: "Create blocks", rawInput: { ServerName: "lark", ToolName: "docx_create" } });
+        update({ sessionUpdate: "tool_call_update", toolCallId: child + ":call_child_mcp_1", status: "completed", rawOutput: { output: "ok" } });
+        write("SYSTEM_MESSAGE", { source: "SYSTEM", content: "\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-10T07:20:10Z sender=" + child + " priority=HIGH content=Doc written\n</SYSTEM_MESSAGE>" });
+        chunk("Final summary.");
+        write("PLANNER_RESPONSE", { content: "Final summary." });
+        send({ id: msg.id, result: { stopReason: "end_turn" } });
+        // Trailing idle subagent tool call (e.g. Swarm worker while parent is idle) must not open an agentTurn.
+        setTimeout(() => {
+          update({ sessionUpdate: "tool_call", toolCallId: child + ":call_child_idle_2", name: "call_mcp_tool", status: "in_progress", title: "Idle worker call", rawInput: { ServerName: "lark", ToolName: "docx_get" } });
+          update({ sessionUpdate: "tool_call_update", toolCallId: child + ":call_child_idle_2", status: "completed", rawOutput: { output: "done" } });
+        }, 120);
       } else if (text.startsWith("start")) {
         wakeHold = text === "start-slow" ? 2500 : 0;
         write("USER_INPUT", { source: "USER_EXPLICIT", content: "<USER_REQUEST>" + text + "</USER_REQUEST>" });
@@ -307,5 +329,44 @@ describe("agy agent-initiated turns", () => {
     );
     expect(session?.hasPendingBackgroundWork?.()).toBe(false);
     expect(session?.getPendingBackgroundWork?.()).toEqual([]);
+  }, 20_000);
+
+  it("isolates bridged subagent tool calls from the parent turn and retires same-turn subagents without stuck background state", async () => {
+    const child = "cca3ad2f-e64f-430d-85ce-6c99960ba276";
+    const seen = await start();
+    session?.queue.push({
+      text: "subagent-same-turn",
+      uuid: "client-sub",
+    });
+    await vi.waitFor(
+      () => expect(seen.filter((m) => m.type === "result")).toHaveLength(1),
+      { timeout: 10_000 },
+    );
+    // Same-turn invoke_subagent already reported via SYSTEM_MESSAGE before end_turn.
+    expect(session?.hasPendingBackgroundWork?.()).toBe(false);
+    expect(session?.getPendingBackgroundWork?.()).toEqual([]);
+
+    // Wait for the idle-phase bridged subagent tool updates to arrive as well.
+    await vi.waitFor(
+      () => {
+        const subMsgs = seen.filter((m) => m.isSubagent === true);
+        expect(subMsgs.length).toBeGreaterThanOrEqual(4);
+      },
+      { timeout: 10_000 },
+    );
+    // Bridged child tool calls while idle must never start a parent agentTurn.
+    expect(markers(seen)).not.toContain("turn_started");
+
+    const subMsgs = seen.filter((m) => m.isSubagent === true);
+    for (const msg of subMsgs) {
+      expect(msg.agentId).toBe(child);
+      expect(msg.isSidechain).toBe(true);
+      const block = Array.isArray(msg.message?.content)
+        ? (msg.message.content[0] as { id?: string; tool_use_id?: string })
+        : undefined;
+      const id = block?.id ?? block?.tool_use_id ?? "";
+      expect(id.startsWith("call_child_")).toBe(true);
+      expect(id.includes(":")).toBe(false);
+    }
   }, 20_000);
 });

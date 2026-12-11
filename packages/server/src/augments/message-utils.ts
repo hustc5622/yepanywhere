@@ -96,6 +96,11 @@ export function isResultMessage(message: Record<string, unknown>): boolean {
   return message.type === "result";
 }
 
+import {
+  isValidAgyConversationId,
+  splitAgyToolCallTarget,
+} from "../sessions/agy-tools.js";
+
 /**
  * Check if a message signals end of streaming (Claude message_stop or Gemini result).
  */
@@ -108,14 +113,27 @@ export function isStreamingComplete(message: Record<string, unknown>): boolean {
  *
  * Legacy SDK: messages have parent_tool_use_id (pointing to Task tool_use id).
  * SDK 0.2.76+: messages have agentId and isSidechain=true instead.
+ * Antigravity historical journals: bridged child tool events carried
+ * `<subagentConversationId>:<callId>` under the parent `session_id`.
  */
 export function markSubagent<
   T extends {
     parent_tool_use_id?: string | null;
     agentId?: string | null;
     isSidechain?: boolean;
+    isSubagent?: boolean;
+    session_id?: string | null;
+    message?: unknown;
+    content?: unknown;
   },
->(message: T): T & { isSubagent?: boolean; parentToolUseId?: string } {
+>(
+  message: T,
+): T & {
+  isSubagent?: boolean;
+  isSidechain?: boolean;
+  agentId?: string | null;
+  parentToolUseId?: string;
+} {
   // Legacy: parent_tool_use_id identifies subagent messages
   if (message.parent_tool_use_id) {
     return {
@@ -131,6 +149,69 @@ export function markSubagent<
       isSubagent: true,
     };
   }
+  if (message.isSubagent) return message;
+
+  const sessionId =
+    typeof message.session_id === "string" ? message.session_id : null;
+  if (sessionId && isValidAgyConversationId(sessionId)) {
+    const inner =
+      typeof message.message === "object" &&
+      message.message !== null &&
+      !Array.isArray(message.message)
+        ? (message.message as Record<string, unknown>)
+        : undefined;
+    const rawContent = inner?.content ?? message.content;
+    if (Array.isArray(rawContent) && rawContent.length > 0) {
+      let subagentId: string | undefined;
+      let toolBlockCount = 0;
+      let allMatchSameSubagent = true;
+      const rewrittenBlocks = rawContent.map((entry) => {
+        if (
+          typeof entry !== "object" ||
+          entry === null ||
+          Array.isArray(entry)
+        ) {
+          return entry;
+        }
+        const block = entry as Record<string, unknown>;
+        const idField =
+          block.type === "tool_use"
+            ? "id"
+            : block.type === "tool_result"
+              ? "tool_use_id"
+              : null;
+        if (!idField) return entry;
+        const rawId = block[idField];
+        if (typeof rawId !== "string" || !rawId.includes(":")) {
+          allMatchSameSubagent = false;
+          return entry;
+        }
+        const target = splitAgyToolCallTarget(rawId, sessionId);
+        if (
+          !target.subagentId ||
+          (subagentId && target.subagentId !== subagentId)
+        ) {
+          allMatchSameSubagent = false;
+          return entry;
+        }
+        subagentId = target.subagentId;
+        toolBlockCount += 1;
+        return { ...block, [idField]: target.callId };
+      });
+      if (allMatchSameSubagent && toolBlockCount > 0 && subagentId) {
+        return {
+          ...message,
+          ...(inner
+            ? { message: { ...inner, content: rewrittenBlocks } }
+            : { content: rewrittenBlocks }),
+          isSubagent: true,
+          isSidechain: true,
+          agentId: subagentId,
+        };
+      }
+    }
+  }
+
   return message;
 }
 

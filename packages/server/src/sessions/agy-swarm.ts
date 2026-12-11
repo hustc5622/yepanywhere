@@ -45,16 +45,10 @@ import {
   parseAgyTranscriptSteps,
   readAgyStepCallIds,
 } from "./agy-store.js";
-import { cleanAgyToolOutput } from "./agy-tools.js";
+import { cleanAgyToolOutput, isValidAgyConversationId } from "./agy-tools.js";
 
-const UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const UUID_EXTRACT_RE =
   /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
-const V1_REALM_RE = /^[A-Za-z0-9_-]{1,64}$/;
-const V1_ACTOR_RE =
-  /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?:@[A-Za-z0-9][A-Za-z0-9_.-]{0,63})?$/;
-const V1_LEAF_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
 const AUXILIARY_ROLE_NAME_RE = /^(?:narrator|monitor)(?:-\d+)?$/i;
 const NARRATOR_NAME_RE = /^narrator(?:-(\d+))?$/i;
@@ -85,19 +79,6 @@ function asNumber(value: unknown): number | undefined {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value === "bigint") return Number(value);
   return undefined;
-}
-
-function isValidAgyConversationId(id: string): boolean {
-  if (!id || id.includes("..")) return false;
-  if (UUID_RE.test(id)) return true;
-  if (!id.startsWith("v1/")) return false;
-  const parts = id.split("/");
-  return (
-    parts.length === 4 &&
-    V1_REALM_RE.test(parts[1] ?? "") &&
-    V1_ACTOR_RE.test(parts[2] ?? "") &&
-    V1_LEAF_RE.test(parts[3] ?? "")
-  );
 }
 
 function safeBrainPath(

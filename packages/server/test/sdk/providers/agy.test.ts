@@ -22,13 +22,16 @@ import {
   convertAgyApproval,
   convertAgyUpdate,
   fromAgyMode,
+  reconcileAgyBackgroundUnitsFromTranscript,
   recordAgyToolNames,
   toAgyMode,
 } from "../../../src/sdk/providers/agy.js";
+import { parseAgyTranscriptSteps } from "../../../src/sessions/agy-store.js";
 import {
   canonicalizeAgyToolName,
   inferAgyNativeToolName,
   normalizeAgyToolArguments,
+  splitAgyToolCallTarget,
 } from "../../../src/sessions/agy-tools.js";
 
 // `agy models` output captured from Antigravity CLI 1.5.16 (Google AI Ultra).
@@ -827,5 +830,266 @@ describe("agy spawn env", () => {
     // Without the opt-in agy inherits whatever the host already has.
     expect(env.HTTPS_PROXY).toBeUndefined();
     expect(env.HTTP_PROXY).toBeUndefined();
+  });
+});
+
+describe("agy bridged subagent tool updates and causal background reconciliation", () => {
+  const parentId = "f705ac1e-a526-4bfa-a20c-18e234ebe386";
+  const childA = "cca3ad2f-e64f-430d-85ce-6c99960ba276";
+  const childB = "ac8aba9b-a74f-4d38-877b-84cdb41dcad5";
+
+  it("splits bridged <subagentId>:<callId> tool call ids and tags SDK messages as subagent traffic", () => {
+    expect(
+      splitAgyToolCallTarget("call_8534084312725517594", parentId),
+    ).toEqual({ callId: "call_8534084312725517594" });
+    expect(
+      splitAgyToolCallTarget(`${childA}:call_12478464163624286478`, parentId),
+    ).toEqual({
+      subagentId: childA,
+      callId: "call_12478464163624286478",
+    });
+    expect(
+      splitAgyToolCallTarget(`${childA}:${childB}:call_999999`, parentId),
+    ).toEqual({
+      subagentId: childB,
+      callId: "call_999999",
+    });
+    expect(splitAgyToolCallTarget(`${parentId}:call_111111`, parentId)).toEqual(
+      {
+        callId: "call_111111",
+      },
+    );
+
+    const names = new Map<string, string>();
+    const compositeId = `${childA}:call_12478464163624286478`;
+    recordAgyToolNames(
+      {
+        method: "session/update",
+        params: {
+          sessionId: parentId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: compositeId,
+            name: "call_mcp_tool",
+          },
+        },
+      },
+      names,
+    );
+
+    const seen = new Map<string, { name: string; input: string }>();
+    const started = convertAgyUpdate(
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: compositeId,
+        title: "Create doc blocks",
+        status: "in_progress",
+        rawInput: {
+          ServerName: "lark",
+          ToolName: "docx_v1_documentBlockChildren_create",
+        },
+      } as never,
+      parentId,
+      seen,
+      names,
+    );
+    expect(started).toHaveLength(1);
+    expect(started[0]).toMatchObject({
+      type: "assistant",
+      session_id: parentId,
+      isSubagent: true,
+      isSidechain: true,
+      agentId: childA,
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "tool_use",
+            id: "call_12478464163624286478",
+            name: "mcp__lark__docx_v1_documentBlockChildren_create",
+          },
+        ],
+      },
+    });
+
+    const finished = convertAgyUpdate(
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: compositeId,
+        status: "failed",
+        rawOutput: { error: "rate limit" },
+      } as never,
+      parentId,
+      seen,
+      names,
+      Date.now() - 45,
+    );
+    expect(finished).toHaveLength(1);
+    expect(finished[0]).toMatchObject({
+      type: "user",
+      session_id: parentId,
+      isSubagent: true,
+      isSidechain: true,
+      agentId: childA,
+      message: {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "call_12478464163624286478",
+            is_error: true,
+            content: "rate limit",
+          },
+        ],
+      },
+    });
+  });
+
+  it("upgrades synthetic invoke_subagent background units from persisted GENERIC receipts and retires same-turn wake-ups in causal step order", () => {
+    const units = new Map([
+      [
+        `${parentId}/task-77`,
+        {
+          startedAt: 1_000,
+          kind: "command" as const,
+          label: "git clone",
+          wakesSession: true,
+          syntheticId: false,
+        },
+      ],
+      [
+        "subagent:call_sub_1",
+        {
+          startedAt: 2_000,
+          kind: "subagent" as const,
+          label: "Doc Writer A",
+          wakesSession: true,
+          syntheticId: true,
+        },
+      ],
+      [
+        "subagent:call_sub_2",
+        {
+          startedAt: 2_100,
+          kind: "subagent" as const,
+          label: "Doc Writer B",
+          wakesSession: true,
+          syntheticId: true,
+        },
+      ],
+    ]);
+
+    const steps = parseAgyTranscriptSteps(
+      [
+        JSON.stringify({
+          step_index: 76,
+          type: "PLANNER_RESPONSE",
+          tool_calls: [
+            { name: "run_command", args: { CommandLine: "git clone" } },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 77,
+          type: "GENERIC",
+          status: "RUNNING",
+          content: `Created At: 2026-12-10T14:30:51+08:00\nTool is running as a background task with task id: ${parentId}/task-77`,
+        }),
+        JSON.stringify({
+          step_index: 88,
+          type: "SYSTEM_MESSAGE",
+          content: `\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-10T06:31:46Z sender=${parentId}/task-77 priority=HIGH content=Task finished\n</SYSTEM_MESSAGE>`,
+        }),
+        JSON.stringify({
+          step_index: 201,
+          type: "PLANNER_RESPONSE",
+          tool_calls: [
+            { name: "invoke_subagent", args: { Role: "Doc Writer A" } },
+            { name: "invoke_subagent", args: { Role: "Doc Writer B" } },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 202,
+          type: "GENERIC",
+          status: "DONE",
+          content: `Created At: 2026-12-10T14:50:42+08:00\nCompleted At: 2026-12-10T14:50:51+08:00\nCreated the following subagent:\n{\n  "conversationId": "${childB}"\n}`,
+        }),
+        JSON.stringify({
+          step_index: 203,
+          type: "GENERIC",
+          status: "DONE",
+          content: `Created At: 2026-12-10T14:50:48+08:00\nCompleted At: 2026-12-10T14:50:51+08:00\nCreated the following subagent:\n{\n  "conversationId": "${childA}"\n}`,
+        }),
+        JSON.stringify({
+          step_index: 206,
+          type: "SYSTEM_MESSAGE",
+          content: `\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-10T07:20:10Z sender=${childA} priority=HIGH content=Child A done\n</SYSTEM_MESSAGE>`,
+        }),
+        JSON.stringify({
+          step_index: 210,
+          type: "SYSTEM_MESSAGE",
+          content: `\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-10T07:31:21Z sender=${childB} priority=HIGH content=Child B done\n</SYSTEM_MESSAGE>`,
+        }),
+        JSON.stringify({
+          step_index: 213,
+          type: "PLANNER_RESPONSE",
+          content: "All research and documents are complete.",
+        }),
+      ].join("\n"),
+    );
+
+    reconcileAgyBackgroundUnitsFromTranscript(steps, units);
+    expect(units.size).toBe(0);
+  });
+
+  it("never lets an earlier SYSTEM_MESSAGE retire a synthetic timer started at a later step in the same turn", () => {
+    const units = new Map([
+      [
+        "schedule:call_old_timer",
+        {
+          startedAt: 1_000,
+          kind: "schedule" as const,
+          label: "old timer",
+          wakesSession: true,
+          syntheticId: true,
+          createdStep: 5,
+        },
+      ],
+      [
+        "schedule:call_new_timer",
+        {
+          startedAt: 3_000,
+          kind: "schedule" as const,
+          label: "new timer",
+          wakesSession: true,
+          syntheticId: true,
+        },
+      ],
+    ]);
+
+    const steps = parseAgyTranscriptSteps(
+      [
+        JSON.stringify({
+          step_index: 12,
+          type: "SYSTEM_MESSAGE",
+          content:
+            "\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-10T07:00:00Z sender=timer priority=HIGH content=Check progress\n</SYSTEM_MESSAGE>",
+        }),
+        JSON.stringify({
+          step_index: 15,
+          type: "PLANNER_RESPONSE",
+          tool_calls: [{ name: "schedule", args: { DurationSeconds: 60 } }],
+        }),
+        JSON.stringify({
+          step_index: 16,
+          type: "GENERIC",
+          status: "DONE",
+          content: "Scheduled one-shot timer.",
+        }),
+      ].join("\n"),
+    );
+
+    reconcileAgyBackgroundUnitsFromTranscript(steps, units);
+    expect([...units.keys()]).toEqual(["schedule:call_new_timer"]);
+    expect(units.get("schedule:call_new_timer")?.createdStep).toBe(16);
   });
 });
