@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { type OhMyRouterThroughputStatus, api } from "../../api/client";
 import { AgyAccountCard } from "../../components/AgyAccountCard";
+import { PiGoogleUltraCard } from "../../components/PiGoogleUltraCard";
 import { SettingsListSkeleton } from "../../components/SettingsSkeleton";
 import { Skeleton } from "../../components/Skeleton";
 import { useProviders } from "../../hooks/useProviders";
@@ -227,6 +228,10 @@ export function ProvidersSettings() {
                       onRefresh={refetchProviders}
                       defaultExpanded
                     />
+                  )}
+                {provider.id === "pi" &&
+                  serverProviders.some((info) => info.name === "pi") && (
+                    <PiGoogleUltraCard onRefresh={refetchProviders} />
                   )}
               </div>
               {provider.metadata.website && (

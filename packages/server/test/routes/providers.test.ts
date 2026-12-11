@@ -335,4 +335,71 @@ describe("provider routes", () => {
     });
     expect(getClaudeUsage).toHaveBeenCalledWith({ fresh: true });
   });
+
+  it("drives Pi Google AI Ultra sign-in through the login service", async () => {
+    const pending = {
+      status: "pending" as const,
+      authUrl: "https://accounts.google.com/o/oauth2/v2/auth?client_id=pi",
+      error: null,
+      startedAt: "2026-12-11T00:00:00Z",
+    };
+    const piGoogleUltraLogin = {
+      getAccount: vi.fn(async () => ({
+        installed: true,
+        authenticated: false,
+        piPath: "/h/pi",
+        login: null,
+      })),
+      startLogin: vi.fn(async () => pending),
+      getLoginState: vi.fn(() => pending),
+      submitCallback: vi.fn(async (callback: unknown) => {
+        if (callback !== "http://127.0.0.1:1/oauth2callback?code=ok") {
+          throw new Error("Paste the final callback URL from the browser");
+        }
+        return { ...pending, status: "completed" as const, authUrl: null };
+      }),
+      cancelLogin: vi.fn(),
+      logout: vi.fn(async () => undefined),
+    };
+    const app = createProvidersRoutes({
+      piGoogleUltraLogin: piGoogleUltraLogin as never,
+    });
+
+    expect(
+      await (await app.request("/pi/google-ultra/account?fresh=1")).json(),
+    ).toMatchObject({ installed: true, authenticated: false });
+    expect(piGoogleUltraLogin.getAccount).toHaveBeenCalledWith({ fresh: true });
+    expect(
+      await (
+        await app.request("/pi/google-ultra/login", { method: "POST" })
+      ).json(),
+    ).toEqual({ login: pending, error: null });
+
+    const ok = await app.request("/pi/google-ultra/login/callback", {
+      method: "POST",
+      body: JSON.stringify({
+        callback: "http://127.0.0.1:1/oauth2callback?code=ok",
+      }),
+    });
+    expect((await ok.json()).login.status).toBe("completed");
+    const bad = await app.request("/pi/google-ultra/login/callback", {
+      method: "POST",
+      body: JSON.stringify({ callback: "bad\nline" }),
+    });
+    expect(bad.status).toBe(400);
+
+    await app.request("/pi/google-ultra/login", { method: "DELETE" });
+    expect(piGoogleUltraLogin.cancelLogin).toHaveBeenCalled();
+    await app.request("/pi/google-ultra/logout", { method: "POST" });
+    expect(piGoogleUltraLogin.logout).toHaveBeenCalled();
+
+    const disabled = createProvidersRoutes({
+      enabledProviders: ["agy"],
+      piGoogleUltraLogin: piGoogleUltraLogin as never,
+    });
+    expect(
+      (await disabled.request("/pi/google-ultra/login", { method: "POST" }))
+        .status,
+    ).toBe(404);
+  });
 });

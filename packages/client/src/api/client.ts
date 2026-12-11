@@ -1165,6 +1165,39 @@ export const api = {
   logoutAgy: () =>
     fetchJSON<{ ok: boolean }>("/providers/agy/logout", { method: "POST" }),
 
+  // Pi Google AI Ultra sign-in (`pi auth login google-ai-ultra` on the host).
+  getPiGoogleUltraAccount: (options?: { fresh?: boolean }) =>
+    fetchJSON<import("@yep-anywhere/shared").PiGoogleUltraAccountResponse>(
+      options?.fresh
+        ? "/providers/pi/google-ultra/account?fresh=1"
+        : "/providers/pi/google-ultra/account",
+    ),
+  startPiGoogleUltraLogin: () =>
+    fetchJSON<{
+      login: import("@yep-anywhere/shared").PiGoogleUltraLoginState | null;
+      error: string | null;
+    }>("/providers/pi/google-ultra/login", { method: "POST" }),
+  getPiGoogleUltraLogin: () =>
+    fetchJSON<{
+      login: import("@yep-anywhere/shared").PiGoogleUltraLoginState | null;
+    }>("/providers/pi/google-ultra/login"),
+  submitPiGoogleUltraCallback: (callback: string) =>
+    fetchJSON<{
+      login: import("@yep-anywhere/shared").PiGoogleUltraLoginState | null;
+      error: string | null;
+    }>("/providers/pi/google-ultra/login/callback", {
+      method: "POST",
+      body: JSON.stringify({ callback }),
+    }),
+  cancelPiGoogleUltraLogin: () =>
+    fetchJSON<{ ok: boolean }>("/providers/pi/google-ultra/login", {
+      method: "DELETE",
+    }),
+  logoutPiGoogleUltra: () =>
+    fetchJSON<{ ok: boolean }>("/providers/pi/google-ultra/logout", {
+      method: "POST",
+    }),
+
   getCodexUsage: (options?: { fresh?: boolean }) =>
     fetchJSON<CodexUsageResponse>(
       options?.fresh ? "/codex-bridge/usage?fresh=1" : "/codex-bridge/usage",

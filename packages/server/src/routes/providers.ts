@@ -14,6 +14,10 @@ import {
   type AgyLoginService,
   getAgyLoginService,
 } from "../sdk/providers/agy-login.js";
+import {
+  type PiGoogleUltraLoginService,
+  getPiGoogleUltraLoginService,
+} from "../sdk/providers/pi-login.js";
 import { closeAgyLanguageServerPool } from "../sdk/providers/agy-ls-pool.js";
 import {
   closeAllAgyWarmClients,
@@ -44,6 +48,8 @@ interface ProviderRouteDeps {
   runtimeController?: RuntimeController;
   /** Test seam for Antigravity sign-in. */
   agyLogin?: AgyLoginService;
+  /** Test seam for Pi Google AI Ultra sign-in. */
+  piGoogleUltraLogin?: PiGoogleUltraLoginService;
   /** Test seam for Antigravity quota (embedded LS RPC / `agy -p /usage`). */
   agyUsage?: Pick<AgyUsageService, "getUsage"> &
     Partial<Pick<AgyUsageService, "invalidate">>;
@@ -187,6 +193,65 @@ export function createProvidersRoutes(deps: ProviderRouteDeps = {}): Hono {
     try {
       await (await agyLogin()).logout();
       await closeAgyWarm();
+      return c.json({ ok: true });
+    } catch (error) {
+      return c.json({ error: errorText(error) }, 400);
+    }
+  });
+
+  // Pi Google AI Ultra sign-in (`pi auth login google-ai-ultra`). The child
+  // is official Pi; Yep only relays the URL and an optional callback paste.
+  const piUltraLogin = () =>
+    deps.piGoogleUltraLogin ?? getPiGoogleUltraLoginService();
+  const piDisabled = () => !isProviderEnabled("pi", deps.enabledProviders);
+
+  routes.get("/pi/google-ultra/account", async (c) => {
+    if (piDisabled()) return c.json({ error: "Provider not found" }, 404);
+    return c.json(
+      await piUltraLogin().getAccount({
+        fresh: c.req.query("fresh") === "1",
+      }),
+    );
+  });
+
+  routes.post("/pi/google-ultra/login", async (c) => {
+    if (piDisabled()) return c.json({ error: "Provider not found" }, 404);
+    try {
+      const login = await piUltraLogin().startLogin();
+      return c.json({ login, error: null });
+    } catch (error) {
+      return c.json({ login: null, error: errorText(error) }, 400);
+    }
+  });
+
+  routes.get("/pi/google-ultra/login", (c) => {
+    if (piDisabled()) return c.json({ error: "Provider not found" }, 404);
+    return c.json({ login: piUltraLogin().getLoginState() });
+  });
+
+  routes.post("/pi/google-ultra/login/callback", async (c) => {
+    if (piDisabled()) return c.json({ error: "Provider not found" }, 404);
+    const body = await readJsonObject(c);
+    try {
+      const login = await piUltraLogin().submitCallback(
+        body.callback ?? body.code,
+      );
+      return c.json({ login, error: null });
+    } catch (error) {
+      return c.json({ login: null, error: errorText(error) }, 400);
+    }
+  });
+
+  routes.delete("/pi/google-ultra/login", (c) => {
+    if (piDisabled()) return c.json({ error: "Provider not found" }, 404);
+    piUltraLogin().cancelLogin();
+    return c.json({ ok: true });
+  });
+
+  routes.post("/pi/google-ultra/logout", async (c) => {
+    if (piDisabled()) return c.json({ error: "Provider not found" }, 404);
+    try {
+      await piUltraLogin().logout();
       return c.json({ ok: true });
     } catch (error) {
       return c.json({ error: errorText(error) }, 400);

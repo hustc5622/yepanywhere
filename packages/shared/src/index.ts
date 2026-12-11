@@ -784,6 +784,19 @@ export type {
   CursorUsage,
 } from "./cursor.js";
 export type {
+  PiGoogleUltraAccountResponse,
+  PiGoogleUltraLoginState,
+  PiGoogleUltraLoginStatus,
+} from "./pi-google-ultra.js";
+export {
+  PI_GOOGLE_AI_ULTRA_CREDENTIAL_ID,
+  PI_GOOGLE_AI_ULTRA_DEFAULT_MODEL_ID,
+  PI_GOOGLE_AI_ULTRA_MODEL_PREFIX,
+  PI_GOOGLE_AI_ULTRA_PROVIDER_ID,
+  isPiGoogleAiUltraModelId,
+  piGoogleAiUltraBareModelId,
+} from "./pi-google-ultra.js";
+export type {
   AgyAccountResponse,
   AgyCredits,
   AgyLoginState,

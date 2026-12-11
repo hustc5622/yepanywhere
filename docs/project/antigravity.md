@@ -59,7 +59,7 @@ NO_PROXY=localhost,127.0.0.1,::1,*.local,api.deepseek.com
 - 远端代理连不上或拒绝时，分流代理返回 502，不会改成直连，避免模型请求在你不知情时换了出口。
 - 分流代理记住最近一次上游失败（5 分钟内有效，任一次成功即清除，日志事件 `agy_upstream_proxy_failed`）。出口断开时 agy 刷不了 token，会报 `Authentication required` / `Please sign in`；这期间 Yep 不把 agy 标成未登录，会话错误改报代理不可用（`agy.proxy_unavailable`），而不是让用户重新登录。
 - 分流代理只处理 CONNECT（HTTPS），没有认证。它只监听回环地址，远端代理的凭据只保存在 Yep 进程里，不会出现在 agy 的环境变量中。
-- 其他 provider（Claude、Codex、Pi 等）继续用 runtime 自己的网络环境。
+- Claude、Codex 等其他 provider 继续用 runtime 自己的网络环境。Pi 的 Google AI Ultra 登录、额度检查和模型请求共用这个分流代理，因为 launchd 不继承 shell 里的 `HTTPS_PROXY`；Pi 的工具流量同样只在 Google 域名上走 `YEP_AGY_PROXY`。
 - 没设 `YEP_AGY_PROXY` 时不改写任何变量，agy 继承宿主已有的代理设置。
 - `NO_PROXY` 没设时用内置默认值（本机回环与 `*.local` 直连）。
 
@@ -127,6 +127,8 @@ Antigravity CLI（核对版本 `1.5.21`）提供两套独立能力：一是单�
   - Swarm Worker 会话没有 `USER_INPUT` 步骤，其初始任务 brief 与留言板唤醒均以 `SYSTEM_MESSAGE` 注入；`buildAgyPiSession` 在读取子会话时开启 `includeSystemAssignments: true`，提取派工指令并跳过紧邻的冗余 `[swarm] new board message #N` 门铃提示，使子会话抽屉顶部直接呈现收到的完整任务说明。
 - **实时流与进程保活**：
   - `swarm`、`read_board`、`post_message`、`invoke_subagent` 等在 ACP 实时流中直接通过 `rawOutput` 返回 JSON 对象（无 `.output` 字符串字段），`agyToolResultText` 将非空对象序列化为 JSON 字符串，保持实时流与落盘 `transcript_full.jsonl` 一致。
+  - 子会话与 Swarm Worker 执行 MCP 等桥接工具时，`agy acp` 会在父会话 `session/update` 流中推送 `<childConversationId>:<callId>` 复合 `toolCallId`；`AgyProvider`（及历史 journal 回放的 `markSubagent`）从源头拆分前缀还原局部 `callId` 并标注 `isSubagent: true` 与 `agentId`，不混入主会话顶层工具流，也不在主会话空闲时误触发 `turn_started`。
+  - `invoke_subagent` 在实时 `tool_call_update(completed)` 中可能返回空回执并在同一 `session/prompt` 内部等待子会话完成；`AgyProvider` 在回合收尾时通过自适应扩窗读取新增 transcript 步骤，从落盘 `GENERIC` 回执补全真实 `conversationId` / `task id`，再按 `step_index` 因果序核销随后到达的 `<SYSTEM_MESSAGE>` 与终止操作。
   - `swarm{action:"add"}` 秒级返回后主会话可能结束当前轮次等待慢速 Worker 回帖；`AgyProvider.hasPendingBackgroundWork()` 通过 `hasActiveAgySwarmWorkersSync` 检查是否存在仍在运行（未进入 `waiting` 且未 `killed`）的业务 Worker 或刚到达的未读留言板唤醒消息，确保后台协作期间主 `agy acp` 进程不会被 Supervisor 空闲回收，同时将主会话状态准确标为后台运行。
 - **子会话树与 API**：
   - `AgySessionReader` 合并 `members.json`、父会话 `swarm add` / `invoke_subagent` 工具调用结果及 `conversation_summaries.db`（只读）构建 `getAgentMappings`、`getAgentSession` 与多级祖先校验的 `getAgentSessionInTree`（覆盖 Worker 自建的嵌套 helper）。

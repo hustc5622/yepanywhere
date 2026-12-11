@@ -178,3 +178,32 @@ export async function restorePiIsolatedAgentDir(
     );
   }
 }
+
+/**
+ * Make the user's Pi `auth.json` visible inside the overlay.
+ *
+ * Native sync already links every user entry. Isolated mode removes those
+ * links, which would hide a Google AI Ultra login from the official `pi`
+ * process. This restores only the credential file, not extensions or MCP.
+ */
+export async function linkPiUserAuth(
+  userDir: string,
+  overlayDir: string,
+): Promise<void> {
+  const user = resolve(userDir);
+  const overlay = resolve(overlayDir);
+  if (user === overlay) return;
+  const target = join(user, "auth.json");
+  const source = await lstatOrNull(target);
+  if (!source || source.isSymbolicLink()) return;
+  await mkdir(overlay, { recursive: true });
+  const dest = join(overlay, "auth.json");
+  const current = await lstatOrNull(dest);
+  if (current?.isSymbolicLink()) {
+    if ((await readlink(dest)) === target) return;
+    await unlink(dest);
+  } else if (current) {
+    return;
+  }
+  await linkEntry(target, dest);
+}

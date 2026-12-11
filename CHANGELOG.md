@@ -8,6 +8,7 @@ and this independent release line uses calendar versions in `YYYY.M.N` format.
 ## [Unreleased]
 
 ### Added
+- Pi 可以使用本机官方 CLI 已登录的 Google AI Ultra，并在 Yep 里完成登录。设置了 `YEP_AGY_PROXY` 时，登录、额度检查和模型请求走 Antigravity 同一个本机分流代理，只把 Google 域名送出去，工具流量仍直连；launchd 不继承 shell 代理时不再因为刷新登录失败。新建会话的 Pi 凭据里多一项「Google AI Ultra」（Gemini 4 Hydrogen、Neon、Carbon 和 Gemini 3.5 Flash-Lite）；没有保存过其他 Pi 模型时默认选中 Hydrogen。这项额度与现有 LLM gateway 的 API key 分开，选中某把 key 时仍只列出那把 key 的模型。登录按钮在新建会话和设置 → 提供商里，跑的是官方 `pi auth login google-ai-ultra`，凭证留在 `~/.pi/agent/auth.json`，Yep 不读取。`YEP_PI_GOOGLE_AI_ULTRA=off` 可以隐藏这条订阅。
 - Cursor（`cursor`）支持只读发现、展示并无缝接管新版 Cursor App（3.32+ Agents 视图 / Molten 守护进程，`~/.grok/agent-host-daemon/sessions/<id>/session.sqlite`）与终端交互式 CLI（`~/.cursor/chats/<md5(cwd)>/<id>/store.db`）的本机原生会话：
   - **多源只读解析与线性根结构还原**：支持解析 `session.sqlite` 的 `manifestVersion: 1` 与 `manifestVersion: 2` 线性拆分存储（`agentHost:{prompt,turns,archives}:*` + `agentKv:blob:*`），按位还原标准 `ConversationStateStructure` protobuf 并完整展示对话、思考（含 `[Previous conversation summary]:` 压缩摘要）、工具调用详情与上下文窗口用量；自动只读关联 `data.sqlite` 过滤 `subagentChild` / `sideChat` 内部子会话、待删除会话、空白未发送标签页及 `isArchived` 会话，保留迁移会话的真实 `updatedAtMs` 并忽略只读打开产生的 0 字节 `-wal` 侧车文件，同时补齐焦点监听与外部会话活跃度对 `session.sqlite` / `-wal` 的实时感知。
   - **按需物化续聊接管与终端导入工具**：在 Yep 中对来自 Cursor App 或交互终端的会话发送后续消息时，自动在 `agent acp` 调用 `session/load` 前只读物化（或在未分叉时增量追平）到 `~/.cursor/acp-sessions/<id>/{meta.json,store.db}` 完成接管，全过程零写入 Cursor App 自有数据库；另附 `scripts/import-cursor-app-sessions.ts` 支持一键导出至 `~/.cursor/chats/` 供终端 `agent --resume <id>` 直接接管。说明见 `docs/project/cursor.md`。
@@ -51,6 +52,9 @@ and this independent release line uses calendar versions in `YYYY.M.N` format.
 - 会话消息底部的时间戳不再只显示「时:分」：当天的消息仍显示 `21:50`，更早的消息带上日期，规则与侧栏会话列表一致（昨天 → `昨天 21:50`，一周内 → `周一 21:50`，今年内 → `5月20日 21:50`，跨年 → `2024-05-20 21:50`）。悬停仍显示完整时间。
 
 ### Fixed
+- 从源头修复 Antigravity（`agy`）子 Agent 工具调用倒挂在主会话最终答复下方及会话结束后误挂「后台运行」的问题：
+  - **识别并隔离桥接子会话工具流**：`agy acp` 在父会话 `session/update` 通道转发子会话（`invoke_subagent` / Swarm Worker）工具事件时使用 `<childConversationId>:<callId>` 复合调用 ID；现已在 `AgyProvider` 与 `markSubagent` 源头拆分该前缀，还原局部 `callId` 并标注 `isSubagent: true` / `agentId`（历史 runtime 事件日志回放同步归一化），使其不再混入父会话 `overlay`、不截断父会话流式文本，空闲期间到达的后台 Worker 工具更新也不再误触发父会话自主轮次。
+  - **按 Transcript 步骤因果序核销后台任务**：移除原先将整轮 `turnBackgroundUnits` 一律保护跳过的限制，改用自适应扩窗的 `readAgyTranscriptStepsAfter` 按真实 `step_index` 顺序从落盘 `GENERIC` 回执补全实时流缺失的 `invoke_subagent` 子会话 UUID / 后台任务 ID 并记录启动步号，精准核销同一 `session/prompt` 回合内部或后续唤醒回合到达的 `<SYSTEM_MESSAGE>` 与 `manage_task` / `manage_subagents` 终止操作，消除长回合结束后残留的假「后台运行」状态。
 - 修复 `SessionMetadataService` 在文件监听（尤其是 Linux `inotify`）与本地保存并发时复活已取消星标/已清除字段的竞态：新增保存中脏键追踪（`savingDirtySessionIds`）与局部变更代数校验（`stateGeneration`），丢弃在本地修改或写盘期间读到的过期磁盘快照，并补齐 `flush()` 供停机与测试等待写盘落盘。
 - 修复「开始新会话」中 Cursor 提供商选项偶发加载不出来的问题：`CursorAccountService` 将 Keychain 中未过期 JWT 的有效登录判定与 `~/.cursor/cli-config.json` 的展示身份（`authInfo.authId`）解耦，`agent status --format json` 超时（由 8 秒收紧至 5 秒）时若本地存在未过期的合法 Keychain JWT 仍保持 `authenticated: true`（不匹配时不借用旧账号邮箱/昵称），不再误判为未登录并覆写缓存 60 秒；同时将成功认证缓存延长至 5 分钟并启用后台刷新（stale-while-revalidate），瞬时探测失败不再把已确认登录的 Cursor 藏进「显示未安装」。
 - 修复 Antigravity（`agy`）首轮提问因异步 MCP server 尚未初始化完成而丢失 MCP 工具（如 `call_mcp_tool`）的竞态：预热与冷启动会话统一通过内嵌 Language Server 的 `GetMcpServerStates` 轮询检查仍处于 `PENDING` 状态的本机 MCP server（单次上限 5 秒，无 MCP 或已就绪时几乎零延迟，接口不支持或超时自动降级放行），避免慢启动 MCP 错过首轮系统提示词注入。

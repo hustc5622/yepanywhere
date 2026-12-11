@@ -12,6 +12,7 @@ import type {
   SlashCommand,
   ThinkingConfig,
 } from "@yep-anywhere/shared";
+import { PI_GOOGLE_AI_ULTRA_PROVIDER_ID } from "@yep-anywhere/shared";
 import { getDataDir } from "../../config.js";
 import { resolveGatewayKeyForChannel } from "../../llm-gateways/gateway-keys.js";
 import {
@@ -60,6 +61,7 @@ import type {
   SDKMessage,
   UserMessage,
 } from "../types.js";
+import { googleSplitProxyEnv } from "./agy-network.js";
 import { filterEnvForChildProcess } from "./env-filter.js";
 import {
   piCommandCachePath,
@@ -74,7 +76,13 @@ import {
   piPickerReasoningEfforts,
 } from "./pi-model-compat.js";
 import {
+  type GoogleAiUltraCatalog,
+  isGoogleAiUltraDisabled,
+  loadGoogleAiUltraCatalog,
+} from "./pi-google-ultra.js";
+import {
   isPiNativeConfigEnabled,
+  linkPiUserAuth,
   restorePiIsolatedAgentDir,
   syncPiNativeAgentDir,
 } from "./pi-native-agent-dir.js";
@@ -135,6 +143,11 @@ export interface PiProviderConfig {
   extensionPath?: string;
   /** RPC command timeout. */
   timeout?: number;
+  /**
+   * Test seam for the Google AI Ultra catalog. Production probes `pi`.
+   * `YEP_PI_GOOGLE_AI_ULTRA=off` skips that probe.
+   */
+  googleAiUltraCatalog?: () => Promise<GoogleAiUltraCatalog>;
 }
 
 interface JsonRecord {
@@ -151,8 +164,13 @@ interface PiRpcResponse extends JsonRecord {
 }
 
 interface PiModelRoute {
-  /** Gateway channel this model is served by. */
-  channel: LlmGatewayChannel;
+  /** Gateway channel this model is served by. Absent for a native Pi provider. */
+  channel?: LlmGatewayChannel;
+  /**
+   * Official Pi provider id, such as `google-ai-ultra`. The model is not
+   * registered through Yep's extension; Pi already knows it.
+   */
+  nativeProviderId?: string;
   /** Model id as the gateway (and therefore Pi) knows it. */
   bareModelId: string;
   protocols: LlmGatewayRequestProtocol[];
@@ -163,6 +181,7 @@ interface PiCatalogRoute {
   channelId: string;
   bareModelId: string;
   protocols: LlmGatewayRequestProtocol[];
+  nativeProviderId?: string;
 }
 
 interface PiModelCatalog {
@@ -474,12 +493,14 @@ function buildPiExtensionConfig(
   >();
 
   for (const [qualifiedId, route] of routes) {
+    if (route.nativeProviderId || !route.channel) continue;
+    const channel = route.channel;
     const model = modelsById.get(qualifiedId);
     if (!model) continue;
     for (const protocol of route.protocols) {
-      const id = piProviderId(protocol, route.channel);
+      const id = piProviderId(protocol, channel);
       const entry = byProvider.get(id) ?? {
-        channel: route.channel,
+        channel,
         protocol,
         models: [],
       };
@@ -564,6 +585,14 @@ function buildPiModelRoutes(
   );
   const routes = new Map<string, PiModelRoute>();
   for (const [modelId, catalogRoute] of catalogRoutes) {
+    if (catalogRoute.nativeProviderId) {
+      routes.set(modelId, {
+        nativeProviderId: catalogRoute.nativeProviderId,
+        bareModelId: catalogRoute.bareModelId,
+        protocols: [],
+      });
+      continue;
+    }
     const channel = channelsById.get(catalogRoute.channelId);
     if (!channel) continue;
     routes.set(modelId, {
@@ -583,6 +612,34 @@ function buildPiModelRoutes(
  * falls back to any channel that serves that bare model (preferring the
  * default channel) instead of failing the session start.
  */
+/**
+ * Provider id Pi should use for a route. Native plans (Google AI Ultra) keep
+ * Pi's own provider id; gateway models use the generated extension provider.
+ */
+function resolvePiRouteTarget(
+  route: PiModelRoute,
+  preferredProtocol: LlmGatewayRequestProtocol | undefined,
+  currentProtocol: LlmGatewayRequestProtocol | undefined,
+): { providerId: string; protocol?: LlmGatewayRequestProtocol } {
+  if (route.nativeProviderId) return { providerId: route.nativeProviderId };
+  if (!route.channel) {
+    throw new Error(`Pi model "${route.bareModelId}" has no endpoint`);
+  }
+  const protocol =
+    preferredProtocol && route.protocols.includes(preferredProtocol)
+      ? preferredProtocol
+      : currentProtocol && route.protocols.includes(currentProtocol)
+        ? currentProtocol
+        : route.protocols[0];
+  if (!protocol) {
+    throw new Error(`Pi model "${route.bareModelId}" has no endpoint`);
+  }
+  return {
+    providerId: piProviderId(protocol, route.channel),
+    protocol,
+  };
+}
+
 function resolvePiModelRoute(
   routes: Map<string, PiModelRoute>,
   requested: string,
@@ -594,7 +651,7 @@ function resolvePiModelRoute(
     ([, route]) => route.bareModelId === requested,
   );
   const preferred =
-    candidates.find(([, route]) => route.channel.isDefault) ?? candidates[0];
+    candidates.find(([, route]) => route.channel?.isDefault) ?? candidates[0];
   if (!preferred) return null;
   return { modelId: preferred[0], route: preferred[1] };
 }
@@ -898,6 +955,7 @@ export class PiProvider implements AgentProvider {
   private readonly userAgentDir: string;
   private readonly extensionPath: string;
   private readonly timeout: number;
+  private readonly googleAiUltraCatalog?: () => Promise<GoogleAiUltraCatalog>;
   private modelCache?: { catalog: PiModelCatalog; at: number };
   /** In-flight background refresh, shared so concurrent callers fetch once. */
   private modelRefresh?: Promise<PiModelCatalog>;
@@ -916,6 +974,13 @@ export class PiProvider implements AgentProvider {
       config.extensionPath ??
       resolve(import.meta.dirname, "../../../resources/pi-yep-extension.mjs");
     this.timeout = config.timeout ?? 300_000;
+    this.googleAiUltraCatalog = config.googleAiUltraCatalog;
+  }
+
+  /** Drop cached gateway and Google AI Ultra catalogs after sign-in or sign-out. */
+  invalidateModelCatalog(): void {
+    this.modelCache = undefined;
+    this.modelRefresh = undefined;
   }
 
   async isInstalled(): Promise<boolean> {
@@ -928,12 +993,26 @@ export class PiProvider implements AgentProvider {
 
   async getAuthStatus(): Promise<AuthStatus> {
     const installed = await this.isInstalled();
-    const authenticated = resolveLlmGatewayChannels(process.env).length > 0;
+    const gateway = resolveLlmGatewayChannels(process.env).length > 0;
+    const ultra = installed
+      ? (await this.googleUltraState()).authenticated
+      : false;
+    const authenticated = gateway || ultra;
     return {
       installed,
       authenticated: installed && authenticated,
       enabled: installed && authenticated,
     };
+  }
+
+  private async googleUltraState(): Promise<GoogleAiUltraCatalog> {
+    if (this.googleAiUltraCatalog) return this.googleAiUltraCatalog();
+    if (isGoogleAiUltraDisabled()) {
+      return { authenticated: false, models: [] };
+    }
+    const piPath = await this.findPiPath();
+    if (!piPath) return { authenticated: false, models: [] };
+    return loadGoogleAiUltraCatalog(piPath);
   }
 
   /**
@@ -954,7 +1033,9 @@ export class PiProvider implements AgentProvider {
   }): Promise<ModelInfo[]> {
     const catalog = await this.loadRoutableCatalog(options);
     return catalog.models.filter((model) => {
-      const bareModelId = catalog.routes.get(model.id)?.bareModelId ?? model.id;
+      const route = catalog.routes.get(model.id);
+      if (route?.nativeProviderId === PI_GOOGLE_AI_ULTRA_PROVIDER_ID) return true;
+      const bareModelId = route?.bareModelId ?? model.id;
       return (
         isVisibleGatewayModel(bareModelId) && !isHiddenGatewayModel(model.id)
       );
@@ -1009,7 +1090,11 @@ export class PiProvider implements AgentProvider {
   private async fetchRoutableCatalog(): Promise<PiModelCatalog> {
     const cached = this.modelCache;
     const channels = resolveLlmGatewayChannels(process.env);
-    if (channels.length === 0) return { models: [], routes: new Map() };
+    const ultra = await this.googleUltraState();
+    const ultraModels = ultra.authenticated ? ultra.models : [];
+    if (channels.length === 0 && ultraModels.length === 0) {
+      return { models: [], routes: new Map() };
+    }
 
     const results = await Promise.allSettled(
       channels.map((channel) => fetchLlmGatewayModels(channel)),
@@ -1081,13 +1166,43 @@ export class PiProvider implements AgentProvider {
       if (!configured.has(channelId)) this.channelModelCache.delete(channelId);
     }
 
+    for (const model of ultraModels) {
+      if (routes.has(model.id)) continue;
+      const bareModelId = model.id.startsWith(
+        `${PI_GOOGLE_AI_ULTRA_PROVIDER_ID}/`,
+      )
+        ? model.id.slice(PI_GOOGLE_AI_ULTRA_PROVIDER_ID.length + 1)
+        : model.id;
+      routes.set(model.id, {
+        channelId: PI_GOOGLE_AI_ULTRA_PROVIDER_ID,
+        bareModelId,
+        protocols: [],
+        nativeProviderId: PI_GOOGLE_AI_ULTRA_PROVIDER_ID,
+      });
+      merged.push(model);
+    }
+
     if (!anyFresh && merged.length === 0) {
       return cached
         ? clonePiModelCatalog(cached.catalog)
         : { models: [], routes: new Map() };
     }
 
-    const models = withPiReasoningCapabilities(merged, routes);
+    const models = [
+      ...merged.filter(
+        (model) =>
+          routes.get(model.id)?.nativeProviderId ===
+          PI_GOOGLE_AI_ULTRA_PROVIDER_ID,
+      ),
+      ...withPiReasoningCapabilities(
+        merged.filter(
+          (model) =>
+            routes.get(model.id)?.nativeProviderId !==
+            PI_GOOGLE_AI_ULTRA_PROVIDER_ID,
+        ),
+        routes,
+      ),
+    ];
     const catalog = { models, routes };
     this.modelCache = { catalog: clonePiModelCatalog(catalog), at: Date.now() };
     return clonePiModelCatalog(catalog);
@@ -1138,24 +1253,20 @@ export class PiProvider implements AgentProvider {
         );
       }
       const { modelId, route } = resolved;
-      const protocols = route.protocols;
-      const protocol =
-        preferredProtocol && protocols.includes(preferredProtocol)
-          ? preferredProtocol
-          : runtime.currentProtocol &&
-              protocols.includes(runtime.currentProtocol)
-            ? runtime.currentProtocol
-            : protocols[0];
-      if (!protocol) throw new Error(`Pi model "${modelId}" has no endpoint`);
+      const target = resolvePiRouteTarget(
+        route,
+        preferredProtocol,
+        runtime.currentProtocol,
+      );
       await requireClient().send({
         type: "set_model",
-        provider: piProviderId(protocol, route.channel),
-        // Pi knows the model under its bare gateway id; the channel namespace
-        // only exists on Yep's side.
+        provider: target.providerId,
+        // Pi knows the model under its bare id; the channel namespace only
+        // exists on Yep's side.
         modelId: route.bareModelId,
       });
       runtime.currentModel = modelId;
-      runtime.currentProtocol = protocol;
+      runtime.currentProtocol = target.protocol;
       runtime.contextWindow = runtime.models.find(
         (model) => model.id === modelId,
       )?.contextWindow;
@@ -1312,14 +1423,6 @@ export class PiProvider implements AgentProvider {
     }
 
     const channels = resolveLlmGatewayChannels(process.env);
-    if (channels.length === 0) {
-      yield {
-        type: "error",
-        error:
-          "Pi requires an LLM gateway (YEP_LLM_GATEWAY_API_KEY or a compatible legacy alias, plus any extra channels in YEP_LLM_GATEWAYS).",
-      };
-      return;
-    }
 
     try {
       const catalog = await this.loadRoutableCatalog();
@@ -1329,7 +1432,9 @@ export class PiProvider implements AgentProvider {
         gatewaySessionConfig,
       );
       if (models.length === 0) {
-        throw new Error("No LLM gateway channel returned any model for Pi");
+        throw new Error(
+          "Pi needs a signed-in Google AI Ultra plan or an LLM gateway (YEP_LLM_GATEWAY_API_KEY, or extra channels in YEP_LLM_GATEWAYS).",
+        );
       }
       runtime.models = models;
       runtime.routes = buildPiModelRoutes(channels, catalog.routes);
@@ -1354,24 +1459,19 @@ export class PiProvider implements AgentProvider {
           {
             requestedModel: requestedModelId,
             resolvedModel: requestedModel,
-            channel: requestedRoute.channel.id,
+            channel:
+              requestedRoute.channel?.id ?? requestedRoute.nativeProviderId,
           },
           "Resolved a Pi model id without a channel prefix to a gateway channel",
         );
       }
-      const requestedProtocols = requestedRoute.protocols;
-      const requestedProtocol =
-        gatewaySessionConfig?.requestProtocol &&
-        requestedProtocols.includes(gatewaySessionConfig.requestProtocol)
-          ? gatewaySessionConfig.requestProtocol
-          : requestedProtocols[0];
-      if (!requestedProtocol) {
-        throw new Error(`Pi model "${requestedModel}" has no usable endpoint`);
-      }
-      const requestedProviderId = piProviderId(
-        requestedProtocol,
-        requestedRoute.channel,
+      const requestedTarget = resolvePiRouteTarget(
+        requestedRoute,
+        gatewaySessionConfig?.requestProtocol,
+        undefined,
       );
+      const requestedProtocol = requestedTarget.protocol;
+      const requestedProviderId = requestedTarget.providerId;
 
       const existing = options.resumeSessionId
         ? await findPiSessionFile(options.resumeSessionId, this.sessionsDir)
@@ -1403,6 +1503,19 @@ export class PiProvider implements AgentProvider {
           },
           "Failed to prepare Pi agent dir; starting with its current contents",
         );
+      }
+      if (requestedRoute.nativeProviderId) {
+        try {
+          await linkPiUserAuth(this.userAgentDir, this.agentDir);
+        } catch (error) {
+          getLogger().warn(
+            {
+              event: "pi_auth_link_failed",
+              error: error instanceof Error ? error.message : String(error),
+            },
+            "Failed to link Pi auth.json into the agent dir",
+          );
+        }
       }
       const args = [
         "--mode",
@@ -1499,6 +1612,10 @@ export class PiProvider implements AgentProvider {
 
       if (runtime.sideChannel)
         childEnv.YEP_PI_SIDE_TOKEN = runtime.sideChannel.token;
+      // Google AI Ultra refreshes OAuth and calls Gemini on Google hosts.
+      // launchd does not inherit the shell proxy, so reuse the Antigravity
+      // splitter: only those domains go out through YEP_AGY_PROXY.
+      Object.assign(childEnv, await googleSplitProxyEnv());
       const client = new PiRpcClient(this.timeout, runtime.sideChannel);
       runtime.client = client;
       client.start(piPath, args, options.cwd, childEnv);

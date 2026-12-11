@@ -54,6 +54,10 @@ process.env.YEP_LLM_GATEWAYS_FILE =
 // with an explicit userAgentDir.
 process.env.YEP_PI_NATIVE_CONFIG = "false";
 
+// Pi's Google AI Ultra probe spawns the real CLI. Tests that exercise it pass
+// a catalog stub or turn this back on explicitly.
+process.env.YEP_PI_GOOGLE_AI_ULTRA = "off";
+
 // Code that falls back to the default data dir (caches, file-operation
 // imports) must never write into the developer's real ~/.yep-anywhere. Tests
 // that care about the location still stub YEP_ANYWHERE_DATA_DIR themselves.

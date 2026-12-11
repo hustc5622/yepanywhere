@@ -9,6 +9,9 @@ import {
   type LlmGatewaySessionConfig,
   type ModelInfo,
   type NewSessionProviderDefaults,
+  PI_GOOGLE_AI_ULTRA_CREDENTIAL_ID,
+  PI_GOOGLE_AI_ULTRA_DEFAULT_MODEL_ID,
+  isPiGoogleAiUltraModelId,
   type ProviderInfo,
   getLlmGatewayModelDefaultLimits,
   getNewSessionProviderDefaults,
@@ -100,6 +103,7 @@ import { CursorModelSelect } from "./CursorModelSelect";
 import { FilterDropdown, type FilterOption } from "./FilterDropdown";
 import { NewSessionSetupSkeleton } from "./NewSessionSkeleton";
 import { PiGatewayKeySelect } from "./PiGatewayKeySelect";
+import { PiGoogleUltraCard } from "./PiGoogleUltraCard";
 import { ThinkingToggleButton } from "./ThinkingToggleButton";
 
 /** A local file uploaded once the session exists, or an upload already on the server. */
@@ -286,6 +290,29 @@ function getPreferredModelId(
   return (
     models.find((m) => m.id === fallbackModelId)?.id ?? models[0]?.id ?? null
   );
+}
+
+function preferredPiModel(
+  models: ModelInfo[],
+  savedModelId?: string | null,
+): string | null {
+  if (savedModelId && models.some((model) => model.id === savedModelId)) {
+    return savedModelId;
+  }
+  return (
+    models.find((model) => model.id === PI_GOOGLE_AI_ULTRA_DEFAULT_MODEL_ID)
+      ?.id ??
+    models.find((model) => isPiGoogleAiUltraModelId(model.id))?.id ??
+    models[0]?.id ??
+    null
+  );
+}
+
+function piGatewayKeyForRequest(
+  keyId: string | null | undefined,
+): string | undefined {
+  if (!keyId || keyId === PI_GOOGLE_AI_ULTRA_CREDENTIAL_ID) return undefined;
+  return keyId;
 }
 
 function getPreferredGatewayModelId(
@@ -814,7 +841,7 @@ export function NewSessionForm({
               savedDefaults?.model ?? provider.currentModel,
             )
           : providerName === "pi"
-            ? getPreferredGatewayModelId(
+            ? preferredPiModel(
                 models,
                 savedGatewayConfig?.model ??
                   savedDefaults?.model ??
@@ -850,7 +877,14 @@ export function NewSessionForm({
           : null,
       );
       setSelectedLlmGatewayKeyId(
-        providerName === "pi" ? (savedDefaults?.llmGatewayKeyId ?? null) : null,
+        providerName === "pi"
+          ? isPiGoogleAiUltraModelId(preferredModel)
+            ? PI_GOOGLE_AI_ULTRA_CREDENTIAL_ID
+            : savedDefaults?.llmGatewayKeyId ===
+                PI_GOOGLE_AI_ULTRA_CREDENTIAL_ID
+              ? null
+              : (savedDefaults?.llmGatewayKeyId ?? null)
+          : null,
       );
       setNamedReasoningEffort(
         providerName === "mcode" || providerName === "agy"
@@ -957,6 +991,9 @@ export function NewSessionForm({
     | ((modelId: string) => boolean)
     | null => {
     if (selectedProvider !== "pi" || !selectedLlmGatewayKeyId) return null;
+    if (selectedLlmGatewayKeyId === PI_GOOGLE_AI_ULTRA_CREDENTIAL_ID) {
+      return (modelId: string) => isPiGoogleAiUltraModelId(modelId);
+    }
     const key = llmGatewayKeys.keys.find(
       (entry) => entry.id === selectedLlmGatewayKeyId,
     );
@@ -967,6 +1004,7 @@ export function NewSessionForm({
       null;
     const reachable = key.status?.ok === true ? (key.status.models ?? []) : [];
     return (modelId: string) => {
+      if (isPiGoogleAiUltraModelId(modelId)) return false;
       if (modelId === "default") return true;
       const separator = modelId.indexOf("/");
       const prefix = separator > 0 ? modelId.slice(0, separator) : null;
@@ -1135,6 +1173,13 @@ export function NewSessionForm({
     (selected: string[]) => {
       const nextModel = selected[0] ?? null;
       if (selectedProvider === "pi") {
+        if (isPiGoogleAiUltraModelId(nextModel)) {
+          setSelectedLlmGatewayKeyId(PI_GOOGLE_AI_ULTRA_CREDENTIAL_ID);
+        } else if (
+          selectedLlmGatewayKeyId === PI_GOOGLE_AI_ULTRA_CREDENTIAL_ID
+        ) {
+          setSelectedLlmGatewayKeyId(null);
+        }
         const nextInfo = availableModels.find(
           (model) => model.id === nextModel,
         );
@@ -1150,7 +1195,12 @@ export function NewSessionForm({
       }
       setSelectedModel(nextModel);
     },
-    [availableModels, selectedGatewayProtocol, selectedProvider],
+    [
+      availableModels,
+      selectedGatewayProtocol,
+      selectedLlmGatewayKeyId,
+      selectedProvider,
+    ],
   );
 
   // Keep the model consistent with the chosen key: if the current model is not
@@ -1604,7 +1654,7 @@ export function NewSessionForm({
           : undefined,
       llmGatewayKeyId:
         selectedProvider === "pi"
-          ? (selectedLlmGatewayKeyId ?? undefined)
+          ? piGatewayKeyForRequest(selectedLlmGatewayKeyId)
           : undefined,
       llmGatewayConfig: llmGatewayConfigForRequest,
     }),
@@ -1752,7 +1802,7 @@ export function NewSessionForm({
             : undefined,
         llmGatewayKeyId:
           selectedProvider === "pi"
-            ? (selectedLlmGatewayKeyId ?? undefined)
+            ? piGatewayKeyForRequest(selectedLlmGatewayKeyId)
             : undefined,
         llmGatewayConfig: llmGatewayConfigForRequest,
         codexInputs: goalObjective
@@ -1973,8 +2023,8 @@ export function NewSessionForm({
           savedProviderDefaults?.llmGatewayConfig,
           llmGatewayConfigForRequest,
         ) &&
-        (savedProviderDefaults?.llmGatewayKeyId ?? null) ===
-          selectedLlmGatewayKeyId
+        piGatewayKeyForRequest(savedProviderDefaults?.llmGatewayKeyId) ===
+          piGatewayKeyForRequest(selectedLlmGatewayKeyId)
       : true;
   const savedPermissionMode = normalizeProviderPermissionMode(
     selectedProvider,
@@ -2244,7 +2294,13 @@ export function NewSessionForm({
         />
       )}
       {selectedProvider === "pi" && (
+        <PiGoogleUltraCard onRefresh={refetchProviders} />
+      )}
+      {selectedProvider === "pi" && (
         <PiGatewayKeySelect
+          googleAiUltra={availableModels.some((model) =>
+            isPiGoogleAiUltraModelId(model.id),
+          )}
           value={selectedLlmGatewayKeyId}
           onChange={setSelectedLlmGatewayKeyId}
           channels={llmGatewayKeys.channels}

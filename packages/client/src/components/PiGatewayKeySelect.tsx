@@ -1,3 +1,4 @@
+import { PI_GOOGLE_AI_ULTRA_CREDENTIAL_ID } from "@yep-anywhere/shared";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { LlmGatewayChannelEntry, LlmGatewayKeyEntry } from "../api/client";
 import {
@@ -19,6 +20,8 @@ interface PiGatewayKeySelectProps {
   modelId?: string;
   disabled?: boolean;
   channels: LlmGatewayChannelEntry[];
+  /** Official Pi Google AI Ultra login is ready to start a session. */
+  googleAiUltra?: boolean;
   loading: boolean;
   busy: boolean;
   error: string | null;
@@ -57,6 +60,7 @@ export function PiGatewayKeySelect({
   modelId,
   disabled,
   channels,
+  googleAiUltra = false,
   loading,
   busy,
   error,
@@ -99,7 +103,8 @@ export function PiGatewayKeySelect({
   // Drop a stale selection (key removed on the server) instead of silently
   // starting the session on a different credential.
   useEffect(() => {
-    if (loading || !value || channels.length === 0) return;
+    if (loading || !value || value === PI_GOOGLE_AI_ULTRA_CREDENTIAL_ID) return;
+    if (channels.length === 0) return;
     if (!allKeys.some((key) => key.id === value)) onChange(null);
   }, [allKeys, channels.length, loading, onChange, value]);
 
@@ -132,8 +137,10 @@ export function PiGatewayKeySelect({
     [onChange, onRemove, value],
   );
 
-  if (loading && channels.length === 0) return <PiGatewayKeySkeleton />;
-  if (channels.length === 0) {
+  if (loading && channels.length === 0 && !googleAiUltra) {
+    return <PiGatewayKeySkeleton />;
+  }
+  if (channels.length === 0 && !googleAiUltra) {
     return error ? (
       <div className="new-session-gateway-key-section">
         <p className="new-session-limit-error" role="alert">
@@ -257,7 +264,7 @@ export function PiGatewayKeySelect({
       <div className="new-session-gateway-key-header">
         <h3>{t("newSessionGatewayKeyTitle")}</h3>
         <div className="gateway-key-header-actions">
-          {!adding && (
+          {!adding && channels.length > 0 && (
             <button
               type="button"
               className="gateway-key-text-button"
@@ -282,6 +289,33 @@ export function PiGatewayKeySelect({
       </p>
 
       <div className="gateway-key-list">
+        {googleAiUltra && (
+          <div className="gateway-key-group">
+            <div
+              className={`gateway-key-row ${selectedId === PI_GOOGLE_AI_ULTRA_CREDENTIAL_ID ? "selected" : ""}`}
+            >
+              <button
+                type="button"
+                className={`gateway-key-option ${selectedId === PI_GOOGLE_AI_ULTRA_CREDENTIAL_ID ? "selected" : ""}`}
+                onClick={() => onChange(PI_GOOGLE_AI_ULTRA_CREDENTIAL_ID)}
+                disabled={disabled || busy}
+                aria-pressed={selectedId === PI_GOOGLE_AI_ULTRA_CREDENTIAL_ID}
+              >
+                <span className="gateway-key-dot" aria-hidden />
+                <span className="gateway-key-body">
+                  <span className="gateway-key-title">
+                    <span className="gateway-key-name">
+                      {t("piGoogleUltraCredential")}
+                    </span>
+                  </span>
+                  <span className="gateway-key-meta">
+                    {t("piGoogleUltraCredentialMeta")}
+                  </span>
+                </span>
+              </button>
+            </div>
+          </div>
+        )}
         {channels.map((channel) => (
           <div className="gateway-key-group" key={channel.id}>
             {multiChannel && (

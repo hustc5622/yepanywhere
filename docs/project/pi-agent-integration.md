@@ -50,6 +50,15 @@ Pi RPC 是严格的一行一个 JSON 对象的 stdin/stdout 协议。Yep 使用�
 
 ## 模型范围
 
+Google AI Ultra 是官方 Pi 的一条原生 provider（`google-ai-ultra`）。Yep 用
+`pi auth check` 和 `pi --list-models google-ai-ultra` 判断登录和模型，不读取
+`~/.pi/agent/auth.json`。新建会话可以在「用 Google 账号登录」里走
+`pi auth login google-ai-ultra`；浏览器在 Yep 主机上时回调会自动完成，否则把
+最终的 `http://127.0.0.1` 网址粘回来。开会话时执行
+`pi --mode rpc --provider google-ai-ultra --model <id>`。没有保存过其他 Pi
+模型时，默认是 `gemini-4-hydrogen`。Gateway 的 API key 选择保持不变；选中
+某把 key 时不列出 Ultra 模型。`YEP_PI_GOOGLE_AI_ULTRA=off` 会隐藏这条订阅。设置了 `YEP_AGY_PROXY` 时，Pi 的 Google 登录、额度检查和模型请求走 Antigravity 同一个本机分流代理，只有 Google 域名走那个出口，工具命令仍直连。
+
 Pi 通过 provider-neutral `fetchLlmGatewayModels()` 读取 gateway
 `/v1/models` 结果，并复用每个模型声明的 endpoint 范围：
 
