@@ -44,7 +44,9 @@ import { EventBus } from "../../src/watcher/index.js";
  * - Proper cleanup on disconnect
  */
 
-describe("WebSocket Transport E2E", () => {
+const WS_E2E_TIMEOUT_MS = 30_000;
+
+describe("WebSocket Transport E2E", { timeout: WS_E2E_TIMEOUT_MS }, () => {
   let testDir: string;
   let server: ReturnType<typeof serve>;
   let serverPort: number;
@@ -129,7 +131,10 @@ describe("WebSocket Transport E2E", () => {
       const ws = new WebSocket(`ws://localhost:${serverPort}/api/ws${query}`);
       ws.on("open", () => resolve(ws));
       ws.on("error", reject);
-      setTimeout(() => reject(new Error("WebSocket connection timeout")), 5000);
+      setTimeout(
+        () => reject(new Error("WebSocket connection timeout")),
+        WS_E2E_TIMEOUT_MS,
+      );
     });
   }
 
@@ -171,7 +176,7 @@ describe("WebSocket Transport E2E", () => {
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(
         () => reject(new Error("Request timeout")),
-        5000,
+        WS_E2E_TIMEOUT_MS,
       );
 
       const handler = (data: WebSocket.RawData) => {

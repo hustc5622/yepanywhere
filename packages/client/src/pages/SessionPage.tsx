@@ -16,6 +16,7 @@ import {
 import { api, isQueuedResumeSessionResponse } from "../api/client";
 import { DisplaySchemaMismatchNotice } from "../components/DisplaySchemaMismatchNotice";
 import { ExpandableSessionTitle } from "../components/ExpandableSessionTitle";
+import { FileViewer } from "../components/FileViewer";
 import { GoalModal } from "../components/GoalModal";
 import { PinIcon } from "../components/PinIcon";
 import { ProcessInfoModal } from "../components/ProcessInfoModal";
@@ -612,6 +613,24 @@ function SessionPageContent({
     enabled: isInspectorVisible,
     onError: () => showToast(t("sessionInspectorDetailsLoadFailed"), "error"),
   });
+  const [openFileTabs, setOpenFileTabs] = useState<string[]>([]);
+  const [activeWorkbenchTab, setActiveWorkbenchTab] = useState("chat");
+  const openOrFocusFileTab = useCallback((path: string) => {
+    setOpenFileTabs((current) =>
+      current.includes(path) ? current : [...current, path],
+    );
+    setActiveWorkbenchTab(path);
+  }, []);
+  const closeFileTab = useCallback((path: string) => {
+    setOpenFileTabs((current) => {
+      const index = current.indexOf(path);
+      const next = current.filter((item) => item !== path);
+      setActiveWorkbenchTab((active) =>
+        active === path ? (next[Math.max(0, index - 1)] ?? "chat") : active,
+      );
+      return next;
+    });
+  }, []);
   const handleTargetFocused = useCallback(() => {
     setTargetMessageId(null);
   }, []);
@@ -3000,127 +3019,195 @@ function SessionPageContent({
           </div>
         )}
 
-        <SessionTranscript
-          loading={loading}
-          projectId={projectId}
-          projectPath={project?.path ?? null}
-          sessionId={sessionId}
-          actualSessionId={actualSessionId}
-          provider={session?.provider}
-          messages={messages}
-          renderItems={renderItems}
-          isProcessing={status.owner === "self" && processState === "in-turn"}
-          latestTurnUsesUpdateTime={
-            status.owner === "external" ||
-            (status.owner === "self" && processState === "waiting-input")
+        <div
+          className="editor-tabbar"
+          role="tablist"
+          aria-label={t("editorTabs" as never)}
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeWorkbenchTab === "chat"}
+            className={`editor-tab${activeWorkbenchTab === "chat" ? " is-active" : ""}`}
+            onClick={() => setActiveWorkbenchTab("chat")}
+          >
+            <span className="editor-tab-label">
+              {t("editorTabChat" as never)}
+            </span>
+          </button>
+          {openFileTabs.map((path) => (
+            <div
+              key={path}
+              role="presentation"
+              className={`editor-tab editor-tab--file${activeWorkbenchTab === path ? " is-active" : ""}`}
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeWorkbenchTab === path}
+                className="editor-tab-main"
+                onClick={() => setActiveWorkbenchTab(path)}
+                title={path}
+              >
+                <TabFileIcon />
+                <span className="editor-tab-label">
+                  {path.split("/").pop() ?? path}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="editor-tab-close"
+                onClick={() => closeFileTab(path)}
+                aria-label={t("editorClose" as never)}
+                title={t("editorClose" as never)}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <div
+          className={`session-workbench-chat${activeWorkbenchTab === "chat" ? "" : " workbench-hidden"}`}
+          style={
+            activeWorkbenchTab === "chat"
+              ? { display: "contents" }
+              : { display: "none" }
           }
-          lastActivityAt={lastStreamActivityAt}
-          isCompacting={
-            isCompacting ||
-            isStartingCodexCompaction ||
-            piCompactionRequest === "starting"
-          }
-          scrollTrigger={scrollTrigger + activeWindowTrimRevision}
-          pendingMessages={pendingMessages}
-          deferredMessages={deferredMessages}
-          markdownAugments={markdownAugments}
-          activeToolApproval={activeToolApproval}
-          hasOlderMessages={
-            displayPage
-              ? Boolean(displayPage.nextCursor)
-              : pagination?.hasOlderMessages
-          }
-          hasNewerMessages={pagination?.hasNewerMessages}
-          loadingOlder={loadingOlder}
-          loadingNewer={loadingNewer}
-          loadingTargetMessage={loadingTargetMessage}
-          onLoadOlderMessages={loadOlderMessages}
-          onLoadNewerMessages={loadNewerMessages}
-          onLoadTargetMessage={loadTargetMessageWindow}
-          onFollowingBottomChange={updateActiveWindowFollowingBottom}
-          onEditUserPrompt={
-            !isViewingHistoricalBranch &&
-            supportsHistoricalMessageEditing(session?.provider)
-              ? handleEditUserPrompt
-              : undefined
-          }
-          onSelectBranch={handleSelectBranch}
-          focusBranchId={pendingBranchFocusId}
-          onBranchFocused={handleBranchFocused}
-          targetMessageId={targetMessageId}
-          targetOccurrence={targetOccurrence}
-          searchQuery={isSessionSearchOpen ? sessionSearchQuery : null}
-          onTargetFocused={handleTargetFocused}
-          transcriptKey={`${sessionId}:${selectedBranchId ?? ""}`}
-          agentContent={agentContent}
-          setAgentContent={setAgentContent}
-          toolUseToAgent={toolUseToAgent}
-          toolUseToAgentIds={toolUseToAgentIds}
-          displayActivity={displayActivity}
-          displayRevision={displayPage?.revision}
-          sessionUpdatesConnected={sessionUpdatesConnected}
-          selectedBranchId={selectedBranchId}
-          hasSideConversation={hasSideConversation}
-          openSideConversation={openSideConversation}
-          onCloseSideConversation={side.close}
-          sideConversationBusy={side.busy}
-        />
-        <SessionComposer
-          sessionConnectionStatus={sessionConnectionStatus}
-          pendingInputRequest={pendingInputRequest}
-          actualSessionId={actualSessionId}
-          sessionId={sessionId}
-          projectId={projectId}
-          isAskUserQuestion={isAskUserQuestion}
-          isPersistedInputRequest={isPersistedInputRequest}
-          hasSideConversation={hasSideConversation}
-          sideVisible={sideVisible}
-          openSideConversation={openSideConversation}
-          approvalAgentName={approvalAgentName}
-          provider={effectiveProvider}
-          approvalCollapsed={approvalCollapsed}
-          setApprovalCollapsed={setApprovalCollapsed}
-          permissionMode={permissionMode}
-          setPermissionMode={setPermissionMode}
-          holdModeEnabled={holdModeEnabled}
-          isHeld={isHeld}
-          setHold={setHold}
-          supportsPermissionMode={supportsPermissionMode}
-          permissionModes={permissionModes}
-          supportsThinkingToggle={supportsThinkingToggle}
-          contextUsage={session?.contextUsage}
-          status={status}
-          processState={processState}
-          onAbort={abortTurn}
-          turnHealth={turnHealth}
-          retryActionLink={retryActionLink}
-          isRestoringEdit={isRestoringEdit}
-          onCancelEdit={handleCancelEdit}
-          historyRewritePending={historyRewritePending}
-          onSend={sendMessage}
-          onQueue={queueMessage}
-          editRewindActive={Boolean(editRewind)}
-          attachments={attachments}
-          onAttach={uploads.attach}
-          onAttachExisting={uploads.attachExisting}
-          onRemoveAttachment={(id) => uploads.remove([id])}
-          onRestoreAttachment={uploads.restoreFile}
-          attachmentOrder={uploads.orderRef.current}
-          uploadProgress={uploads.uploadProgress}
-          commandButtons={commandButtons}
-          onCommandMenuOpen={refreshCommandListing}
-          onCustomCommand={handleCustomCommand}
-          modelPicker={modelPicker}
-          onDraftControlsReady={handleDraftControlsReady}
-          onQuestionSubmit={handleQuestionSubmit}
-          onDeny={handleDeny}
-          onApprove={handleApprove}
-          onApproveAcceptEdits={handleApproveAcceptEdits}
-          onApproveForSession={handleApproveForSession}
-          onApproveStrictAutoReview={handleApproveStrictAutoReview}
-          onApproveAlways={handleApproveAlways}
-          onDenyWithFeedback={handleDenyWithFeedback}
-        />
+        >
+          <SessionTranscript
+            loading={loading}
+            projectId={projectId}
+            projectPath={project?.path ?? null}
+            sessionId={sessionId}
+            actualSessionId={actualSessionId}
+            provider={session?.provider}
+            messages={messages}
+            renderItems={renderItems}
+            isProcessing={status.owner === "self" && processState === "in-turn"}
+            latestTurnUsesUpdateTime={
+              status.owner === "external" ||
+              (status.owner === "self" && processState === "waiting-input")
+            }
+            lastActivityAt={lastStreamActivityAt}
+            isCompacting={
+              isCompacting ||
+              isStartingCodexCompaction ||
+              piCompactionRequest === "starting"
+            }
+            scrollTrigger={scrollTrigger + activeWindowTrimRevision}
+            pendingMessages={pendingMessages}
+            deferredMessages={deferredMessages}
+            markdownAugments={markdownAugments}
+            activeToolApproval={activeToolApproval}
+            hasOlderMessages={
+              displayPage
+                ? Boolean(displayPage.nextCursor)
+                : pagination?.hasOlderMessages
+            }
+            hasNewerMessages={pagination?.hasNewerMessages}
+            loadingOlder={loadingOlder}
+            loadingNewer={loadingNewer}
+            loadingTargetMessage={loadingTargetMessage}
+            onLoadOlderMessages={loadOlderMessages}
+            onLoadNewerMessages={loadNewerMessages}
+            onLoadTargetMessage={loadTargetMessageWindow}
+            onFollowingBottomChange={updateActiveWindowFollowingBottom}
+            onEditUserPrompt={
+              !isViewingHistoricalBranch &&
+              supportsHistoricalMessageEditing(session?.provider)
+                ? handleEditUserPrompt
+                : undefined
+            }
+            onSelectBranch={handleSelectBranch}
+            focusBranchId={pendingBranchFocusId}
+            onBranchFocused={handleBranchFocused}
+            targetMessageId={targetMessageId}
+            targetOccurrence={targetOccurrence}
+            searchQuery={isSessionSearchOpen ? sessionSearchQuery : null}
+            onTargetFocused={handleTargetFocused}
+            transcriptKey={`${sessionId}:${selectedBranchId ?? ""}`}
+            agentContent={agentContent}
+            setAgentContent={setAgentContent}
+            toolUseToAgent={toolUseToAgent}
+            toolUseToAgentIds={toolUseToAgentIds}
+            displayActivity={displayActivity}
+            displayRevision={displayPage?.revision}
+            sessionUpdatesConnected={sessionUpdatesConnected}
+            selectedBranchId={selectedBranchId}
+            hasSideConversation={hasSideConversation}
+            openSideConversation={openSideConversation}
+            onCloseSideConversation={side.close}
+            sideConversationBusy={side.busy}
+          />
+          <SessionComposer
+            sessionConnectionStatus={sessionConnectionStatus}
+            pendingInputRequest={pendingInputRequest}
+            actualSessionId={actualSessionId}
+            sessionId={sessionId}
+            projectId={projectId}
+            isAskUserQuestion={isAskUserQuestion}
+            isPersistedInputRequest={isPersistedInputRequest}
+            hasSideConversation={hasSideConversation}
+            sideVisible={sideVisible}
+            openSideConversation={openSideConversation}
+            approvalAgentName={approvalAgentName}
+            provider={effectiveProvider}
+            approvalCollapsed={approvalCollapsed}
+            setApprovalCollapsed={setApprovalCollapsed}
+            permissionMode={permissionMode}
+            setPermissionMode={setPermissionMode}
+            holdModeEnabled={holdModeEnabled}
+            isHeld={isHeld}
+            setHold={setHold}
+            supportsPermissionMode={supportsPermissionMode}
+            permissionModes={permissionModes}
+            supportsThinkingToggle={supportsThinkingToggle}
+            contextUsage={session?.contextUsage}
+            status={status}
+            processState={processState}
+            onAbort={abortTurn}
+            turnHealth={turnHealth}
+            retryActionLink={retryActionLink}
+            isRestoringEdit={isRestoringEdit}
+            onCancelEdit={handleCancelEdit}
+            historyRewritePending={historyRewritePending}
+            onSend={sendMessage}
+            onQueue={queueMessage}
+            editRewindActive={Boolean(editRewind)}
+            attachments={attachments}
+            onAttach={uploads.attach}
+            onAttachExisting={uploads.attachExisting}
+            onRemoveAttachment={(id) => uploads.remove([id])}
+            onRestoreAttachment={uploads.restoreFile}
+            attachmentOrder={uploads.orderRef.current}
+            uploadProgress={uploads.uploadProgress}
+            commandButtons={commandButtons}
+            onCommandMenuOpen={refreshCommandListing}
+            onCustomCommand={handleCustomCommand}
+            modelPicker={modelPicker}
+            onDraftControlsReady={handleDraftControlsReady}
+            onQuestionSubmit={handleQuestionSubmit}
+            onDeny={handleDeny}
+            onApprove={handleApprove}
+            onApproveAcceptEdits={handleApproveAcceptEdits}
+            onApproveForSession={handleApproveForSession}
+            onApproveStrictAutoReview={handleApproveStrictAutoReview}
+            onApproveAlways={handleApproveAlways}
+            onDenyWithFeedback={handleDenyWithFeedback}
+          />
+        </div>
+        {openFileTabs.map((path) => (
+          <div
+            key={path}
+            className={`file-panel${activeWorkbenchTab === path ? " is-active" : ""}`}
+          >
+            <FileViewer
+              fileRef={{ path, projectId }}
+              onClose={() => closeFileTab(path)}
+            />
+          </div>
+        ))}
       </div>
       {!embedded && (
         <SideConversationPanel
@@ -3194,6 +3281,7 @@ function SessionPageContent({
               processState={processState}
               sessionMenuProps={sessionMenuProps}
               onSelectMessage={handleSelectMessage}
+              onOpenFile={openOrFocusFileTab}
             />
           ) : null
         ) : (
@@ -3233,6 +3321,7 @@ function SessionPageContent({
             processState={processState}
             sessionMenuProps={sessionMenuProps}
             onSelectMessage={handleSelectMessage}
+            onOpenFile={openOrFocusFileTab}
           />
         ))}
     </div>
@@ -3248,5 +3337,24 @@ function SessionPageContent({
         {content}
       </SwarmBoardProvider>
     </SubagentDetailProvider>
+  );
+}
+
+function TabFileIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M14 3v5h5" />
+      <path d="M6 3h8l5 5v13H6z" />
+    </svg>
   );
 }

@@ -1,5 +1,10 @@
+import { readdir, stat } from "node:fs/promises";
 import { normalize, resolve, sep } from "node:path";
-import { type PatchHunk, isUrlProjectId } from "@yep-anywhere/shared";
+import {
+  type PatchHunk,
+  isTextFilePath,
+  isUrlProjectId,
+} from "@yep-anywhere/shared";
 import { type Context, Hono } from "hono";
 import { computeEditAugment } from "../augments/edit-augments.js";
 import {
@@ -13,6 +18,14 @@ import type { ProjectScanner } from "../projects/scanner.js";
 
 export interface FilesDeps {
   scanner: ProjectScanner;
+}
+
+interface ProjectBrowseEntry {
+  name: string;
+  path: string;
+  type: "dir" | "file";
+  size?: number;
+  isText?: boolean;
 }
 
 /**
@@ -105,6 +118,71 @@ export function createFilesRoutes(deps: FilesDeps): Hono {
       highlight: c.req.query("highlight") === "true",
     });
     return c.json(preview);
+  });
+
+  routes.get("/:projectId/files/browse", async (c) => {
+    const projectId = c.req.param("projectId");
+    const relativePath = c.req.query("path") ?? "";
+
+    if (!isUrlProjectId(projectId)) {
+      return c.json({ error: "Invalid project ID format" }, 400);
+    }
+
+    const project = await deps.scanner.getProject(projectId);
+    if (!project) {
+      return c.json({ error: "Project not found" }, 404);
+    }
+
+    const dirPath = resolveFilePath(project.path, relativePath);
+    if (!dirPath) {
+      return c.json({ error: "Invalid directory path" }, 400);
+    }
+
+    try {
+      if (!(await stat(dirPath)).isDirectory()) {
+        return c.json({ error: "Path is not a directory" }, 400);
+      }
+    } catch {
+      return c.json({ error: "Directory not found" }, 404);
+    }
+
+    const normalizedPath = relativePath.replace(/[\\/]+$/, "");
+    const parent = normalizedPath
+      ? normalizedPath.split(/[\\/]/).slice(0, -1).join("/")
+      : null;
+
+    try {
+      const dirents = await readdir(dirPath, { withFileTypes: true });
+      const entries = (
+        await Promise.all(
+          dirents
+            .filter((entry) => entry.isDirectory() || entry.isFile())
+            .map(async (entry): Promise<ProjectBrowseEntry> => {
+              const path = normalizedPath
+                ? `${normalizedPath.replace(/\\/g, "/")}/${entry.name}`
+                : entry.name;
+              if (entry.isDirectory()) {
+                return { name: entry.name, path, type: "dir" };
+              }
+              const absolutePath = resolve(dirPath, entry.name);
+              return {
+                name: entry.name,
+                path,
+                type: "file",
+                size: (await stat(absolutePath)).size,
+                isText: isTextFilePath(absolutePath),
+              };
+            }),
+        )
+      ).sort((a, b) => {
+        if (a.type !== b.type) return a.type === "dir" ? -1 : 1;
+        return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+      });
+
+      return c.json({ path: normalizedPath, parent, entries });
+    } catch {
+      return c.json({ error: "Failed to read directory" }, 500);
+    }
   });
 
   /**

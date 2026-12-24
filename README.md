@@ -76,6 +76,20 @@ pnpm start
 
 在浏览器打开 http://localhost:3400。应用会自动检测已安装的 CLI 智能体。
 
+### Windows 登录自启动
+
+本地分支保留 Windows 计划任务自启动支持：
+
+```bash
+pnpm yep rebuild
+pnpm yep enable-autostart
+pnpm yep status
+```
+
+如需关闭下次登录自启动，运行 `pnpm yep disable-autostart`；它不会停止当前实例。
+
+Windows 部署脚本默认使用根路径 `/`，构建时会把 `YEP_DEPLOY_BASE_PATH`（或 `service-config.json` 的 `BasePath`）作为 `BASE_PATH` 传给前端构建；如需其他路径，请在执行 `pnpm yep rebuild` 前设置。Windows 生产服务的报告目录可在 `%USERPROFILE%\.yep-anywhere\service-config.json` 中通过可选的 `ReportsDir` 配置；也可用 `YEP_REPORTS_DIR` 环境变量覆盖。修改会在服务下次启动时生效。
+
 ## 远程访问
 
 服务器运行在你的机器上，客户端会直接连接服务器的 WebSocket。你可以从手机通过自己的网络访问它，例如 Tailscale、局域网 IP，或者带 SSL 终止的反向代理/隧道（如 Caddy）。

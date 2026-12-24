@@ -21,6 +21,14 @@
     "graph:mcp": "tsx scripts/code-graph/mcp-server.ts",
     "launchd:install": "scripts/install-launchagents.sh",
     "launchd:uninstall": "scripts/uninstall-launchagents.sh",
+    "win-autostart:install": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-task-scheduler.ps1",
+    "win-autostart:uninstall": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall-task-scheduler.ps1",
+    "win:status": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/yep.ps1 status",
+    "win:start": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/yep.ps1 start-prod",
+    "win:stop": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/yep.ps1 stop",
+    "win:restart": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/yep.ps1 restart-prod",
+    "win:rebuild": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/yep.ps1 rebuild",
+    "yep": "node yep.mjs",
     "predev": "corepack pnpm codex:protocol:sync",
     "dev": "node scripts/dev.js",
     "predev:8022": "corepack pnpm codex:protocol:sync",
@@ -35,8 +43,11 @@
     "start": "NODE_ENV=production node packages/server/dist/index.js",
     "build": "corepack pnpm -r build",
     "build:bundle": "tsx scripts/build-bundle.ts",
+    "bundle:lock": "tsx scripts/generate-runtime-lock.ts",
+    "bundle:verify": "tsx scripts/verify-runtime-bundle.ts",
+    "bundle:verify:test": "node --test scripts/verify-runtime-bundle.test.mjs",
     "build:stable": "corepack pnpm --filter client build:stable",
-    "typecheck": "corepack pnpm --filter shared build && corepack pnpm -r --filter '!@yep-anywhere/mobile' exec tsc --noEmit",
+    "typecheck": "corepack pnpm --filter shared build && corepack pnpm -r --filter \"!@yep-anywhere/mobile\" exec tsc --noEmit",
     "test": "corepack pnpm -r test",
     "test:e2e": "corepack pnpm --filter client test:e2e",
     "test:codex-app-server-smoke": "tsx --conditions source scripts/smoke-codex-app-server.ts",
@@ -49,7 +60,7 @@
     "test:typography": "node --test scripts/check-typography.test.mjs",
     "format": "biome format --write .",
     "prepare": "husky",
-    "postinstall": "chmod +x node_modules/.pnpm/node-pty@*/node_modules/node-pty/prebuilds/*/spawn-helper 2>/dev/null; exit 0",
+    "postinstall": "node scripts/postinstall.mjs",
     "site:dev": "cd site && npm run dev",
     "site:build": "cd site && npm run build"
   },
@@ -75,5 +86,5 @@
     }
   },
   "dependencies": {},
-  "version": "2026.11.0"
+  "version": "2026.12.0"
 }

@@ -5967,6 +5967,8 @@ describe("CodexProvider Event Normalization", () => {
       }),
     ]);
     expect(JSON.stringify(messages)).toContain("/private/secret");
+
+    expect(messages[0]?.uuid).toBe("codex-provider-retry-turn-1");
   });
 
   it("preserves the retry cause when Codex reports an unknown terminal error", () => {
@@ -7278,6 +7280,18 @@ describe("CodexProvider Configuration", () => {
         },
       ]);
       expect(result[0]?.id).toBe("gpt-5.5");
+    });
+
+    it("preserves the provider display name", () => {
+      const result = normalize([
+        {
+          id: "gpt-6-astra",
+          model: "gpt-6-astra",
+          displayName: "Official GPT-6 Astra Name",
+        },
+      ]);
+
+      expect(result[0]?.name).toBe("Official GPT-6 Astra Name");
     });
 
     it("filters out hidden models", () => {

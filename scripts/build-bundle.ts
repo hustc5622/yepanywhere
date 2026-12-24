@@ -19,6 +19,7 @@ import {
   promoteStagedDirectory,
   resolveBundleOutputDirectory,
 } from "./promote-staged-directory.js";
+import { createRuntimeShrinkwrap } from "./runtime-package.js";
 
 const ROOT_DIR = path.resolve(import.meta.dirname, "..");
 const CLIENT_DIST = path.join(ROOT_DIR, "packages/client/dist");
@@ -357,6 +358,7 @@ await step("Rewrite @yep-anywhere/shared imports", () => {
         if (!content.includes("@yep-anywhere/shared")) continue;
 
         let relPath = path.relative(path.dirname(fullPath), sharedEntry);
+        relPath = relPath.split(path.sep).join("/");
         // Ensure it starts with ./ for Node.js ESM resolution
         if (!relPath.startsWith(".")) relPath = `./${relPath}`;
 
@@ -490,7 +492,7 @@ await step("Generate bundle package.json", () => {
     },
     scripts: {
       postinstall:
-        "chmod +x node_modules/node-pty/prebuilds/*/spawn-helper node_modules/.pnpm/node-pty@*/node_modules/node-pty/prebuilds/*/spawn-helper 2>/dev/null || true",
+        "node -e \"if(process.platform!=='win32'){const fs=require('fs'),path=require('path');const fix=(d)=>{if(!fs.existsSync(d))return;for(const a of fs.readdirSync(d)){const p=path.join(d,a,'spawn-helper');if(fs.existsSync(p))fs.chmodSync(p,0o755);}};fix('node_modules/node-pty/prebuilds');const pd='node_modules/.pnpm';if(fs.existsSync(pd))for(const e of fs.readdirSync(pd)){if(e.indexOf('node-pty@')===0)fix(path.join(pd,e,'node_modules/node-pty/prebuilds'));}}\"",
     },
     main: "./dist/index.js",
     exports: {
@@ -532,6 +534,14 @@ await step("Generate bundle package.json", () => {
     `  Staged at: ${path.relative(ROOT_DIR, path.join(STAGING_DIR, "package.json"))}`,
   );
   log("  (Original packages/server/package.json unchanged)");
+});
+
+await step("Copy reproducible runtime lock", () => {
+  const shrinkwrap = createRuntimeShrinkwrap(NPM_VERSION);
+  fs.writeFileSync(
+    path.join(STAGING_DIR, "npm-shrinkwrap.json"),
+    `${JSON.stringify(shrinkwrap, null, 2)}\n`,
+  );
 });
 
 // Copy README to staging

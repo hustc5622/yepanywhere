@@ -43,6 +43,7 @@ import type {
 } from "../types/renderItems";
 import { FilePreviewPanel } from "./FilePreviewPanel";
 import { ProviderBadge } from "./ProviderBadge";
+import { RepoTree } from "./RepoTree";
 import { SessionFileDiffPanel } from "./SessionFileDiffPanel";
 import {
   SessionMenu,
@@ -91,6 +92,7 @@ interface SessionInspectorProps {
   legacyDetailsLoading?: boolean;
   legacyDetailsError?: boolean;
   onLoadLegacyDetails?: () => void | Promise<void>;
+  onOpenFile?: (path: string) => void;
   markdownAugments?: Record<string, MarkdownAugment>;
   activeToolApproval?: ActiveToolApproval;
   projectId: string;
@@ -182,6 +184,7 @@ export function SessionInspector({
   legacyDetailsLoading = false,
   legacyDetailsError = false,
   onLoadLegacyDetails,
+  onOpenFile,
   markdownAugments,
   activeToolApproval,
   projectId,
@@ -541,6 +544,13 @@ export function SessionInspector({
       )}
 
       {planProgress && <InspectorPlanProgress progress={planProgress} t={t} />}
+
+      {presentation === "sidebar" && onOpenFile && (
+        <details className="session-inspector-repo" open>
+          <summary>{t("inspectorRepo")}</summary>
+          <RepoTree projectId={projectId} onOpenFile={onOpenFile} />
+        </details>
+      )}
 
       <div className="session-inspector-tabs" role="tablist">
         {BASE_TAB_KEYS.map((tab) => (

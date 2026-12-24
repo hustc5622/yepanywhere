@@ -108,6 +108,10 @@ describe("verify-deploy", () => {
           },
         },
         "/build-info.json": { status: 200, body: expectedBuild },
+        "/api/status/workers": {
+          status: 200,
+          body: { activeWorkers: 0, queueLength: 0, hasActiveWork: false },
+        },
       },
       async (baseUrl) => {
         const result = await runVerify(baseUrl, buildInfo);
